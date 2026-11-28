@@ -19,7 +19,11 @@ import yaml
 DEFAULT_CONFIG = "memdex.yaml"
 FALLBACK_COLLECTION = "references"
 PROJECT_COLLECTION = "docs"  # collection for files uploaded through the UI
-PROJECT_TYPES = ("md", "txt")  # what the UI accepts today; PDF/Word/Excel extraction is Milestone 7
+# File types the ingester can read, as plain text, today. PDF/Word/Excel need extractors - Milestone 7.
+# Anything outside this tuple is refused when memdex.yaml loads, because ingest reads every file as UTF-8 text
+# and would index a PDF's bytes as garbage.
+SUPPORTED_TYPES = ("md", "txt")
+PROJECT_TYPES = SUPPORTED_TYPES  # what the UI accepts - the same set until a type is UI-only
 # all-MiniLM-L6-v2 reads 256 tokens; on ASOH's Markdown corpus 700 chars truncated 0.4% of chunks vs 14% at 1000
 DEFAULT_MAX_CHARS = 700
 
@@ -150,6 +154,19 @@ def _str_list(raw: object, field: str, default: list[str]) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _source_types(raw: object, n: int) -> tuple[str, ...]:
+    """A source's `types`, normalised ("MD", ".md" -> "md"), refusing any type ingest cannot read yet."""
+    types = tuple(t.lower().lstrip(".") for t in _str_list(raw, "types", ["md"]))
+    unsupported = [t for t in types if t not in SUPPORTED_TYPES]
+    if unsupported:
+        raise ConfigError(
+            f"source #{n} lists type(s) {', '.join('.' + t for t in unsupported)} that MemDex cannot read yet "
+            f"(supported: {', '.join('.' + t for t in SUPPORTED_TYPES)}). "
+            "PDF, Word and Excel extraction is Milestone 7; until then those files would be indexed as binary garbage."
+        )
+    return types
+
+
 def load_config(path: str | Path | None = None) -> Config:
     """Precedence for scalar settings: process env > .env (loaded by the CLI) > memdex.yaml > defaults.
 
@@ -185,7 +202,7 @@ def load_config(path: str | Path | None = None) -> Config:
             Source(
                 path=src_path,
                 name=str(s.get("name") or src_path.name),
-                types=tuple(t.lower().lstrip(".") for t in _str_list(s.get("types"), "types", ["md"])),
+                types=_source_types(s.get("types"), n),
                 include=_str_list(s.get("include"), "include", ["**"]),
                 exclude=_str_list(s.get("exclude"), "exclude", []),
                 collections=rules,

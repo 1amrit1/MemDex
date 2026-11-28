@@ -9,7 +9,7 @@
 sources:
   - path: C:\Users\you\Documents\notes
     name: notes          # the "project" name shown in the UI and stored on every chunk (default: folder name)
-    types: [md]          # later: txt, pdf, xlsx, docx
+    types: [md]          # md, txt today; pdf, xlsx, docx are refused at load until Milestone 7
     include: ["**"]
     exclude: [".claude/**", "_BACKUPS/**"]
     collections:         # first match wins; no match -> references

@@ -67,6 +67,24 @@ def test_source_name_defaults_to_folder_and_projects_are_appended(tmp_path):
     assert cfg.sources[1].kind == "project" and cfg.sources[1].default_collection == "docs"
 
 
+@pytest.mark.parametrize("declared,named", [("pdf", ".pdf"), (".PDF", ".pdf"), ("xlsx", ".xlsx"), ("docx", ".docx")])
+def test_unreadable_source_type_is_refused(tmp_path, declared, named):
+    with pytest.raises(ConfigError) as err:
+        load_config(_write(tmp_path, f"sources:\n  - path: docs\n    types: [{declared}]\n"))
+    assert named in str(err.value) and "source #1" in str(err.value) and "Milestone 7" in str(err.value)
+
+
+def test_mixed_types_name_only_the_unreadable_one(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, pdf]\n"))
+    assert ".pdf" in str(err.value) and "(supported: .md, .txt)" in str(err.value)
+
+
+def test_supported_types_are_normalised_and_default_stays_md(tmp_path):
+    cfg = load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: ['.MD', txt]\n  - path: docs\n"))
+    assert cfg.sources[0].types == ("md", "txt") and cfg.sources[1].types == ("md",)
+
+
 def test_missing_source_folder(tmp_path):
     with pytest.raises(ConfigError):
         load_config(_write(tmp_path, "sources:\n  - path: nope\n"))

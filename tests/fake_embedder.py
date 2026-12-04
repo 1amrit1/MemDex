@@ -17,6 +17,7 @@ class FakeEmbedder:
     """Bag-of-words hashed into a small vector; identical text -> identical vector, shared words -> closer."""
 
     model_path = Path("fake-model")
+    MODEL_ID = "fake-bow-16"
 
     def __init__(self, model_dir=None) -> None:  # accepts Embedder's signature so it can replace it
         self.model_dir = Path(model_dir) if model_dir else Path("fake-model")

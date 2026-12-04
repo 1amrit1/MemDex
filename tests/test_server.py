@@ -76,7 +76,8 @@ def test_full_flow(server, tmp_path):
                               ("notes.txt", b"Skookumchuck rapids are best at a big flood tide.\n")])
     code, r = _call(base, "/api/upload", "POST", body, ctype)
     assert code == 200 and [s["rel_path"] for s in r["saved"]] == ["2026/ferry.md", "2026/notes.txt"]
-    assert r["errors"][0]["name"] == "bad.pdf" and "Milestone 7" in r["errors"][0]["error"]
+    assert r["errors"][0]["name"] == "bad.pdf" and r["errors"][0]["status"] == 422 and r["errors"][0]["code"] == "pdf_corrupt"
+    assert "damaged or is not a real PDF" in r["errors"][0]["error"]
     assert r["reindex_started"] is True
 
     for _ in range(100):
@@ -93,6 +94,9 @@ def test_full_flow(server, tmp_path):
     code, s = _call(base, "/api/search?q=ferry+to+Langdale+leaves+at+nine+from+Horseshoe+Bay&k=5&project=Travel")
     assert code == 200 and s["hits"][0]["rel_path"] == "2026/ferry.md" and s["hits"][0]["project"] == "Travel" and s["hits"][0]["collection"] == "docs"
     assert "## MemDex results for" in s["context"]
+    # each hit is cited once, in its ### header: no body line may repeat a heading path (P1-05)
+    paths = {h["heading_path"] for h in s["hits"]}
+    assert not any(line in paths for line in s["context"].split("\n"))
     assert _call(base, "/api/search?q=ferry&project=Nope")[1]["hits"] == []
 
     code, lg = _call(base, "/api/log?n=5")
@@ -157,3 +161,254 @@ def test_health_no_warning_when_env_is_in_config_folder_or_is_real_env(server, t
     monkeypatch.chdir(other)
     _, h = _call(base, "/api/health")
     assert h["env_overrides"]["settings"]["MEMDEX_MAX_CHARS"]["source"] == "environment" and h["env_overrides"]["warning"] is None
+
+
+# ---- PDF uploads and the error contract (Milestone 7, runbook 4.8 D12/D13/D16/D17, 10.9) ---------------------
+
+import sys
+
+from memdex import extract
+from memdex.ui import server as server_module
+from pdf_fixtures import good, locked_pdf, text_pdf
+
+
+def _upload_pdf(base, files, project="Docs", reindex="false"):
+    _call(base, "/api/projects", "POST", {"name": project})
+    body, ctype = _multipart({"project": project, "folder": "", "reindex": reindex}, files)
+    return _call(base, "/api/upload", "POST", body, ctype)
+
+
+def _wait(state):
+    for _ in range(100):
+        if not state.ingest_status["running"]:
+            return
+        time.sleep(0.1)
+    raise AssertionError("ingest did not finish")
+
+
+def test_upload_image_only_pdf_is_422_with_the_message(server):
+    base, _ = server
+    code, r = _upload_pdf(base, [("scan.pdf", text_pdf([None, None]))])
+    assert code == 422 and r["saved"] == []
+    [e] = r["errors"]
+    assert (e["name"], e["status"], e["code"]) == ("scan.pdf", 422, "pdf_image_only")
+    assert e["error"].startswith("scan.pdf has no text layer: its 2 pages are images")
+
+
+def test_upload_encrypted_pdf_is_422(server):
+    base, _ = server
+    code, r = _upload_pdf(base, [("locked.pdf", locked_pdf("pw"))])
+    assert code == 422 and r["errors"][0]["code"] == "pdf_encrypted"
+
+
+def test_upload_oversize_pdf_is_413(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(extract, "MAX_PDF_BYTES", 100)
+    code, r = _upload_pdf(base, [("big.pdf", text_pdf([good("a")]))])
+    assert code == 413 and r["errors"][0]["code"] == "pdf_too_large"
+
+
+def test_upload_docx_is_415(server):
+    base, _ = server
+    code, r = _upload_pdf(base, [("notes.docx", b"PK\x03\x04 not really")])
+    assert code == 415 and r["errors"][0]["error"] == (
+        "notes.docx: MemDex reads .md, .txt and .pdf files. Save it as PDF or plain text and add that. "
+        "(Word and Excel support is planned.)"
+    )
+
+
+def test_upload_mixed_failures_with_nothing_saved_is_400_and_each_entry_keeps_its_status(server):
+    base, _ = server
+    code, r = _upload_pdf(base, [("scan.pdf", text_pdf([None])), ("notes.docx", b"x")])
+    assert code == 400 and sorted(e["status"] for e in r["errors"]) == [415, 422]
+
+
+def test_upload_good_plus_scan_is_200_and_lists_the_refusal(server):
+    base, _ = server
+    code, r = _upload_pdf(base, [("good.pdf", text_pdf([good("a")])), ("scan.pdf", text_pdf([None]))])
+    assert code == 200 and [s["name"] for s in r["saved"]] == ["good.pdf"] and r["saved"][0]["warnings"] == []
+    assert r["errors"][0]["name"] == "scan.pdf" and r["errors"][0]["status"] == 422
+
+
+def test_upload_partly_scanned_pdf_is_200_with_a_warning_and_is_saved(server):
+    base, state = server
+    code, r = _upload_pdf(base, [("mixed.pdf", text_pdf([good("a"), None, good("c")]))])
+    assert code == 200 and r["errors"] == []
+    [w] = r["saved"][0]["warnings"]
+    assert (w["code"], w["status"]) == ("pdf_partly_scanned", 200) and "page 2 of 3" in w["message"]
+    assert (state.cfg.sources_dir / "Docs" / "mixed.pdf").is_file()
+
+
+def test_a_refused_pdf_is_not_written_to_the_project(server):
+    base, state = server
+    _upload_pdf(base, [("scan.pdf", text_pdf([None]))])
+    assert not (state.cfg.sources_dir / "Docs" / "scan.pdf").exists()
+
+
+def test_upload_with_pymupdf_missing_is_503(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    code, r = _upload_pdf(base, [("good.pdf", text_pdf([good("a")]))])
+    assert code == 503 and "PyMuPDF package is missing" in r["error"]
+
+
+def test_ingest_poll_reports_a_failed_job_with_its_own_status(server, fake_embedder, monkeypatch):
+    base, state = server
+    _upload_pdf(base, [("n.md", b"# Hello\n\nworld text here\n")])
+    monkeypatch.setattr(fake_embedder, "is_present", lambda: False)
+    assert _call(base, "/api/ingest", "POST")[0] == 202
+    _wait(state)
+    code, st = _call(base, "/api/ingest/status")
+    assert code == 503 and st["error"]["status"] == 503 and st["error"]["code"] == "model_missing"
+    assert "embedding model not found" in st["error"]["message"] and st["running"] is False
+
+
+def test_ingest_poll_with_nothing_to_index_is_409(server):
+    base, state = server
+    assert _call(base, "/api/ingest", "POST")[0] == 202
+    _wait(state)
+    code, st = _call(base, "/api/ingest/status")
+    assert code == 409 and st["error"]["code"] == "nothing_to_ingest"
+
+
+def test_ingest_poll_unexpected_failure_is_500_internal(server, monkeypatch):
+    base, state = server
+    _upload_pdf(base, [("n.md", b"# Hello\n\nworld text here\n")])
+
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(server_module, "run_ingest", boom)
+    _call(base, "/api/ingest", "POST")
+    _wait(state)
+    code, st = _call(base, "/api/ingest/status")
+    assert code == 500 and st["error"]["code"] == "internal"
+    assert st["error"]["message"].startswith("Indexing failed with an internal error (RuntimeError: disk on fire).")
+
+
+def test_ingest_poll_missing_pymupdf_is_503_and_the_index_is_untouched(server, monkeypatch):
+    base, state = server
+    _upload_pdf(base, [("n.md", b"# Hello\n\nworld text here\n"), ("good.pdf", text_pdf([good("a")]))], reindex="true")
+    _wait(state)
+    assert state.ingest_status["error"] is None
+    before = _call(base, "/api/health")[1]["chunks"]
+    assert before > 0
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    _call(base, "/api/ingest", "POST")
+    _wait(state)
+    code, st = _call(base, "/api/ingest/status")
+    assert code == 503 and st["error"]["code"] == "pdf_support_missing"
+    assert _call(base, "/api/health")[1]["chunks"] == before
+
+
+def test_ingest_report_carries_per_file_warnings(server):
+    base, state = server
+    _upload_pdf(base, [("n.md", b"# Hello\n\nworld text here\n")])
+    (state.cfg.sources_dir / "Docs" / "scan.pdf").write_bytes(text_pdf([None]))  # dropped in by hand, not uploaded
+    _call(base, "/api/ingest", "POST")
+    _wait(state)
+    code, st = _call(base, "/api/ingest/status")
+    assert code == 200 and st["error"] is None
+    [w] = st["report"]["warnings"]
+    assert (w["rel_path"], w["status"], w["code"]) == ("scan.pdf", 422, "pdf_image_only")
+
+
+def test_a_bad_config_is_a_500_not_the_users_fault(server, tmp_cfg):
+    base, _ = server
+    yaml_path, _ = tmp_cfg
+    yaml_path.write_text("sources: nope\n", encoding="utf-8")
+    code, r = _call(base, "/api/projects")
+    assert code == 500 and r["error"].startswith("memdex.yaml could not be used")
+
+
+def test_non_numeric_query_numbers_are_400(server):
+    base, _ = server
+    assert _call(base, "/api/log?n=abc")[0] == 400
+    code, r = _call(base, "/api/search?q=x&k=lots")
+    assert code == 400 and "k must be a whole number" in r["error"]
+
+
+def test_a_bare_valueerror_inside_memdex_is_500_not_400(server, monkeypatch):
+    base, _ = server
+
+    def bug(self, *a, **k):
+        raise ValueError("an internal bug")
+
+    monkeypatch.setattr(server_module.AppState, "do_search", bug)
+    code, r = _call(base, "/api/search?q=x")
+    assert code == 500 and "internal error (ValueError: an internal bug)" in r["error"]
+
+
+def test_malformed_json_body_is_400_and_oversize_body_is_413(server, monkeypatch):
+    base, _ = server
+    assert _call(base, "/api/projects", "POST", b"{not json")[0] == 400
+    assert _call(base, "/api/projects", "POST", b"[1, 2]")[0] == 400
+    monkeypatch.setattr(server_module, "MAX_BODY", 10)
+    code, r = _call(base, "/api/projects", "POST", {"name": "Plenty of bytes in this body"})
+    assert code == 413 and "accepts up to" in r["error"]
+
+
+def test_index_page_accepts_pdf_and_shows_the_job_error_message(server):
+    base, _ = server
+    page = urlopen(base + "/", timeout=10).read().decode()
+    assert ".pdf" in page and "Milestone 7" not in page
+    assert "s.error.message" in page and "data.error.message" in page
+
+
+def test_upload_unexpected_pdf_reader_fault_is_that_files_500_and_the_rest_still_save(server, monkeypatch):
+    base, state = server
+
+    def boom(data, name):
+        raise RuntimeError("mupdf blew up")
+
+    monkeypatch.setattr("memdex.projects.extract_pdf", boom)
+    code, r = _upload_pdf(base, [("a.md", b"# A\n\nsome text here\n"), ("b.pdf", b"%PDF-1.4 x")], reindex="true")
+    _wait(state)
+    assert code == 200 and [s["name"] for s in r["saved"]] == ["a.md"]
+    [e] = r["errors"]
+    assert (e["name"], e["status"], e["code"]) == ("b.pdf", 500, "pdf_internal")
+    assert e["error"] == (
+        "MemDex could not read b.pdf because of an internal error (RuntimeError: mupdf blew up). "
+        "This is a MemDex fault, not a problem with your file."
+    )
+    assert r["reindex_started"] is True
+    assert not (state.cfg.sources_dir / "Docs" / "b.pdf").exists()
+
+
+def test_upload_with_pymupdf_missing_writes_nothing_even_for_a_mixed_upload(server, monkeypatch):
+    base, state = server
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    code, r = _upload_pdf(base, [("a.md", b"# A\n\nsome text here\n"), ("b.pdf", b"%PDF-1.4 x")])
+    assert code == 503 and r["error"] == extract.PDF_SUPPORT_MESSAGE
+    assert not (state.cfg.sources_dir / "Docs" / "a.md").exists()
+
+
+# ---- 4.9 D4: nothing saved with a server fault among the errors is 5xx (ASOH, G-001; 10.9) ----
+
+
+def test_upload_nothing_saved_with_a_server_fault_among_the_errors_is_500(server, monkeypatch):
+    base, state = server
+
+    def boom(data, name):
+        raise RuntimeError("mupdf blew up")
+
+    monkeypatch.setattr("memdex.projects.extract_pdf", boom)
+    code, r = _upload_pdf(base, [("b.pdf", b"%PDF-1.4 x"), ("notes.docx", b"x")])
+    assert code == 500
+    assert r["saved"] == []
+    assert sorted(e["status"] for e in r["errors"]) == [415, 500]
+    assert not (state.cfg.sources_dir / "Docs" / "b.pdf").exists()
+
+
+def test_upload_status_rule():
+    from memdex.ui.server import _upload_status  # inside the test so a missing name fails only this test
+
+    def E(*s):
+        return [{"status": x} for x in s]
+
+    assert _upload_status([{"name": "a"}], E(500)) == 200
+    assert _upload_status([], E(422, 422)) == 422
+    assert _upload_status([], E(415, 422)) == 400
+    assert _upload_status([], E(415, 500)) == 500
+    assert _upload_status([], E(503, 415)) == 503
+    assert _upload_status([], E(503, 500, 415)) == 500

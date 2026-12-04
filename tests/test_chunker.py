@@ -195,3 +195,49 @@ def test_byline_date_and_superseded():
     assert not is_superseded(DOC)
     assert is_superseded("# X\n\n> **SUPERSEDED 2026-10-12** - see Y")
     assert not is_superseded("# X\n\n**Supersedes:** old file")
+
+
+# ---- PDF pages (Milestone 7) ------------------------------------------------------------------------------
+
+from memdex.chunker import chunk_pages, page_label
+from memdex.extract import extract_pdf
+from pdf_fixtures import good, text_pdf
+
+
+def test_page_label_carries_the_total():
+    assert page_label(2, 3) == "page 2 of 3" and page_label(1, 12) == "page 1 of 12"
+
+
+def test_pdf_chunks_never_cross_a_page_and_carry_the_label():
+    doc = extract_pdf(text_pdf([good("alpha"), good("bravo"), good("charlie")]), "x.pdf")
+    chunks = chunk_pages(doc, "x.pdf", max_chars=2000)
+    assert [c.heading_path for c in chunks] == [f"x.pdf > page {n} of 3" for n in (1, 2, 3)]
+    assert [c.page for c in chunks] == [1, 2, 3]
+    for c, word in zip(chunks, ("alpha", "bravo", "charlie")):
+        assert c.text.startswith(c.heading_path + "\n\n") and word in c.text
+        assert [w for w in ("alpha", "bravo", "charlie") if w in c.text] == [word]
+    # a page's chunk lines sit inside that page's line range, after its marker line
+    lines = doc.text.splitlines()
+    for c, page in zip(chunks, doc.pages):
+        assert page.start_line < c.start_line <= c.end_line <= page.end_line
+        assert lines[c.start_line - 1] in c.text
+
+
+def test_a_pdf_line_starting_with_hash_is_not_a_heading():
+    doc = extract_pdf(text_pdf(["# Chapter one of the ferry timetable and the tide tables posted at the dock"]), "x.pdf")
+    [c] = chunk_pages(doc, "x.pdf", max_chars=2000)
+    assert c.heading_path == "x.pdf > page 1 of 1" and "# Chapter one" in c.text
+
+
+def test_an_oversize_pdf_page_splits_but_stays_on_its_page():
+    paras = "\n\n".join(good(f"para{i}") for i in range(12))
+    doc = extract_pdf(text_pdf([paras, good("second")]), "x.pdf")
+    chunks = chunk_pages(doc, "x.pdf", max_chars=300)
+    first = [c for c in chunks if c.page == 1]
+    assert len(first) > 1 and all(c.heading_path == "x.pdf > page 1 of 2" for c in first)
+    assert all(len(c.text) <= 300 for c in chunks)
+    assert [c.page for c in chunks][-1] == 2 and "second" in chunks[-1].text
+
+
+def test_markdown_chunks_carry_no_page():
+    assert {c.page for c in chunk_markdown(DOC, "doc.md", 2000)} == {0}

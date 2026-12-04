@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from memdex.config import ARCHIVE_COLLECTION
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -21,12 +23,15 @@ class Hit:
     doc_date: str
     superseded: bool
     id: str
+    page: int = 0  # PDF page; 0 for Markdown and text
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
 def build_where(collection: str | None = None, project: str | None = None, include_superseded: bool = False) -> dict | None:
+    """One flag lifts both hidden sets (SUPERSEDED files and the archive collection); naming a collection
+    lifts the archive filter only, so `-C archive` works without the flag (runbook 3.3)."""
     conds: list[dict] = []
     if collection:
         conds.append({"collection": collection})
@@ -34,6 +39,8 @@ def build_where(collection: str | None = None, project: str | None = None, inclu
         conds.append({"project": project})
     if not include_superseded:
         conds.append({"superseded": False})
+        if not collection:
+            conds.append({"collection": {"$ne": ARCHIVE_COLLECTION}})
     if not conds:
         return None
     return conds[0] if len(conds) == 1 else {"$and": conds}
@@ -73,9 +80,24 @@ def search(
                 doc_date=str(meta.get("doc_date", "")),
                 superseded=bool(meta.get("superseded", False)),
                 id=str(id_),
+                page=int(meta.get("page", 0) or 0),
             )
         )
     return hits
+
+
+def _body_without_citation(h: Hit) -> str:
+    """The chunk text minus its leading heading-path line, when that line is exactly this hit's path.
+
+    Ingest stores every chunk as f"{heading_path}\n\n{body}" (chunker._make_chunk), and as_context prints the
+    path in the `### n.` header itself, so printing the text verbatim cited every hit twice - LIVE READ
+    2026-11-29, 735 of 3,859 bytes (19.0%) on "capture before change rollback". Only a WHOLE first line equal
+    to the path is dropped: a prefix match would cut a longer line from a stale index and lose body text.
+    """
+    first, _, rest = h.text.lstrip().partition("\n")
+    if first.rstrip() == h.heading_path:
+        return rest.lstrip("\r\n")
+    return h.text
 
 
 def as_context(hits: list[Hit], query: str) -> str:
@@ -84,16 +106,21 @@ def as_context(hits: list[Hit], query: str) -> str:
     `heading_path` already begins with the file's rel_path, because ingest passes it to the chunker as the
     title, so it is printed alone. Until 2026-10-20 both were printed and ASOH's injected citations read
     `CLAUDE.md > CLAUDE.md > PART 1 > ...`, which is wasted tokens on every hook-injected prompt.
+
+    The `### n.` header always carries `heading_path`, and the body's identical first line is dropped, so each
+    hit is cited once and the citation is this function's own guarantee, unlike `as_rules_text`, which relies
+    on the body carrying it. A body that does not open with the path is printed whole.
     """
     if not hits:
         return f"MemDex: no results for: {query}"
     out = [f"## MemDex results for: {query}", ""]
     for n, h in enumerate(hits, 1):
         flag = " (SUPERSEDED)" if h.superseded else ""
-        where = f"score {h.score:.3f} · lines {h.start_line}-{h.end_line} · {h.collection}"
+        place = f"page {h.page}" if h.page else f"lines {h.start_line}-{h.end_line}"
+        where = f"score {h.score:.3f} · {place} · {h.collection}"
         if h.project:
             where += f" · project {h.project}"
-        out += [f"### {n}. {h.heading_path}{flag}", where, "", h.text, ""]
+        out += [f"### {n}. {h.heading_path}{flag}", where, "", _body_without_citation(h), ""]
     return "\n".join(out)
 
 
@@ -127,5 +154,5 @@ def as_table(hits: list[Hit]) -> str:
         tail = h.heading_path.split(" > ")[-1]
         flag = " [SUPERSEDED]" if h.superseded else ""
         proj = f" ({h.project})" if h.project else ""
-        lines.append(f"{n}. {h.score:.3f}  {h.collection:<11}{h.rel_path}:{h.start_line}-{h.end_line}  | {tail}{proj}{flag}")
+        lines.append(f"{n}. {h.score:.3f}  {h.collection:<11}{h.rel_path}:{f'p{h.page}' if h.page else f'{h.start_line}-{h.end_line}'}  | {tail}{proj}{flag}")
     return "\n".join(lines)

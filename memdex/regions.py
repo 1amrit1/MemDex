@@ -13,14 +13,25 @@ Two commands sit on top of it:
 lines, `---` rules and the heading lines themselves, so stored text is NOT a verbatim copy of the source.
 Anything that must be quoted back has to come from disk. The price is that the file may have moved on since
 the index was built, so every read compares `content_hash` and says so when they differ.
+
+For a PDF "the file on disk" means the text `memdex.extract.read_document` extracts from it NOW, which is the
+same function ingest used, so line numbers and the hash line up. A PDF has no Markdown headings: its
+sections are pages, named `page N of M`.
 """
 
 from __future__ import annotations
 
-import hashlib
-import io
 from dataclasses import dataclass, asdict
 from pathlib import Path
+
+from memdex.extract import (
+    PDF_SUPPORT_MESSAGE,
+    Document,
+    ExtractError,
+    PdfSupportMissing,
+    pdf_internal_message,
+    read_document,
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +42,8 @@ class Section:
     chunks: int
     chars: int
     first_chunk: int
+    page_start: int = 0  # PDF pages the section spans; 0 for Markdown and text
+    page_end: int = 0
 
     @property
     def title(self) -> str:
@@ -52,6 +65,8 @@ class Region:
     chars: int
     truncated: bool
     stale: bool
+    page_start: int = 0  # PDF pages the region touches; 0 for Markdown and text
+    page_end: int = 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -115,6 +130,7 @@ def outline(chroma_collection, rel_path: str) -> list[Section]:
         hp = str(row.get("heading_path", ""))
         start, end = int(row.get("start_line", 0)), int(row.get("end_line", 0))
         chars, ordinal = len(row["_text"]), int(row.get("chunk", 0))
+        page = int(row.get("page", 0) or 0)
         if sections and sections[-1].heading_path == hp:
             prev = sections[-1]
             sections[-1] = Section(
@@ -124,24 +140,44 @@ def outline(chroma_collection, rel_path: str) -> list[Section]:
                 chunks=prev.chunks + 1,
                 chars=prev.chars + chars,
                 first_chunk=prev.first_chunk,
+                page_start=min(prev.page_start, page) if prev.page_start else page,
+                page_end=max(prev.page_end, page),
             )
         else:
-            sections.append(Section(hp, start, end, 1, chars, ordinal))
+            sections.append(Section(hp, start, end, 1, chars, ordinal, page, page))
     return sections
 
 
-def _read_lines(path: Path, start: int, end: int) -> tuple[str, str]:
-    """Returns (region text, sha256 of the WHOLE file) - the hash is what detects drift since ingest."""
+def _read_document(path: Path) -> Document:
     try:
-        whole = io.open(path, encoding="utf-8", errors="replace").read()
+        return read_document(path)
     except OSError as exc:
         raise RegionError(f"cannot read {path}: {exc}") from None
-    lines = whole.splitlines()
+    except ExtractError as exc:
+        raise RegionError(exc.message) from None
+    except PdfSupportMissing:
+        raise RegionError(PDF_SUPPORT_MESSAGE) from None
+    except Exception as exc:  # noqa: BLE001 - a PDF reader fault is reported, not dumped as a traceback
+        if path.suffix.lower() != ".pdf":
+            raise
+        raise RegionError(pdf_internal_message(path.name, exc)) from None
+
+
+def _read_lines(path: Path, start: int, end: int) -> tuple[str, str, int, tuple[int, int]]:
+    """(region text, sha256 of the WHOLE extracted text, total lines, (first page, last page)).
+
+    The hash is what detects drift since ingest. The page pair is (0, 0) for anything but a PDF. One read
+    serves all four, so `show` no longer reads the file twice.
+    """
+    doc = _read_document(path)
+    lines = doc.text.splitlines()
     lo = max(1, int(start))
     hi = min(len(lines), int(end) if end else len(lines))
     if lo > len(lines):
         raise RegionError(f"{path.name} has {len(lines)} lines; line {lo} is past the end")
-    return "\n".join(lines[lo - 1 : hi]), hashlib.sha256(whole.encode("utf-8")).hexdigest()
+    touched = [p.number for p in doc.pages if p.kind == "text" and p.start_line <= hi and p.end_line >= lo]
+    pages = (min(touched), max(touched)) if touched else (0, 0)
+    return "\n".join(lines[lo - 1 : hi]), doc.content_hash, len(lines), pages
 
 
 def show(
@@ -176,7 +212,7 @@ def show(
     else:
         hp, lo, hi = rel_path, 1, 0  # 0 = to the end of the file
 
-    text, live_hash = _read_lines(path, lo, hi)
+    text, live_hash, total_lines, (page_start, page_end) = _read_lines(path, lo, hi)
     truncated = len(text) > max_chars > 0
     if truncated:
         text = text[:max_chars]
@@ -185,11 +221,13 @@ def show(
         path=str(path),
         heading_path=hp,
         start_line=lo,
-        end_line=hi if hi else len(io.open(path, encoding="utf-8", errors="replace").read().splitlines()),
+        end_line=hi if hi else total_lines,
         text=text,
         chars=len(text),
         truncated=truncated,
         stale=bool(stored_hash) and stored_hash != live_hash,
+        page_start=page_start,
+        page_end=page_end,
     )
 
 
@@ -201,7 +239,10 @@ def as_outline_text(rel_path: str, sections: list[Section]) -> str:
     total_chars = sum(s.chars for s in sections)
     out = [f"{rel_path} - {len(sections)} sections, {total_chunks} chunks, {total_chars:,} chars", ""]
     for s in sections:
-        out.append(f"  lines {s.start_line:>5}-{s.end_line:<5} {s.chunks:>2} chunk(s) {s.chars:>6} chars  {s.title}")
+        where = f"lines {s.start_line:>5}-{s.end_line:<5}"
+        if s.page_start:  # a PDF: say the page, since that is what the reader will recognise
+            where = f"page {s.page_start:>4}  " + where
+        out.append(f"  {where} {s.chunks:>2} chunk(s) {s.chars:>6} chars  {s.title}")
     # Suggest the meatiest section, not the first: the first is usually the title line, which makes the
     # example look useless at exactly the moment the reader is deciding whether the command is worth using.
     biggest = max(sections, key=lambda x: x.chars)
@@ -210,7 +251,10 @@ def as_outline_text(rel_path: str, sections: list[Section]) -> str:
 
 
 def as_region_text(region: Region) -> str:
-    head = f"--- {region.heading_path}  (lines {region.start_line}-{region.end_line}, {region.chars:,} chars) ---"
+    pages = ""
+    if region.page_start:
+        pages = f"page {region.page_start}, " if region.page_start == region.page_end else f"pages {region.page_start}-{region.page_end}, "
+    head = f"--- {region.heading_path}  ({pages}lines {region.start_line}-{region.end_line}, {region.chars:,} chars) ---"
     body = [head, region.text]
     if region.truncated:
         body.append(

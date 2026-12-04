@@ -28,6 +28,7 @@ class Chunk:
     heading_path: str
     start_line: int  # 1-based, inclusive
     end_line: int
+    page: int = 0  # PDF page the chunk came from; 0 for Markdown and text, which have no pages
 
 
 @dataclass
@@ -179,31 +180,77 @@ def chunk_markdown(text: str, title: str, max_chars: int = 1000) -> list[Chunk]:
 
     chunks: list[Chunk] = []
     for heading_path, blocks in sections:
-        budget = max(200, max_chars - len(heading_path) - 2)
-        parts: list[_Block] = []
-        for b in blocks:
-            parts.extend(_split_oversize(b, budget) if len(b.text) > budget else [b])
-
-        group: list[_Block] = []
-        size = 0
-        for b in parts:
-            added = len(b.text) + (2 if group else 0)
-            if group and size + added > budget:
-                chunks.append(_make_chunk(heading_path, group))
-                group, size = [], 0
-                added = len(b.text)
-            group.append(b)
-            size += added
-        if group:
-            chunks.append(_make_chunk(heading_path, group))
+        chunks.extend(_pack(heading_path, blocks, max_chars))
     return chunks
 
 
-def _make_chunk(heading_path: str, group: list[_Block]) -> Chunk:
+def _pack(heading_path: str, blocks: list[_Block], max_chars: int, page: int = 0) -> list[Chunk]:
+    """Greedy packing of one section's blocks into chunks of at most `max_chars`, cutting only between blocks."""
+    chunks: list[Chunk] = []
+    budget = max(200, max_chars - len(heading_path) - 2)
+    parts: list[_Block] = []
+    for b in blocks:
+        parts.extend(_split_oversize(b, budget) if len(b.text) > budget else [b])
+
+    group: list[_Block] = []
+    size = 0
+    for b in parts:
+        added = len(b.text) + (2 if group else 0)
+        if group and size + added > budget:
+            chunks.append(_make_chunk(heading_path, group, page))
+            group, size = [], 0
+            added = len(b.text)
+        group.append(b)
+        size += added
+    if group:
+        chunks.append(_make_chunk(heading_path, group, page))
+    return chunks
+
+
+def page_label(number: int, total: int) -> str:
+    """'page 2 of 3'. The ' of M' matters: the eval matches headings by substring, so without it 'page 1'
+    would also match 'page 12'."""
+    return f"page {number} of {total}"
+
+
+def chunk_pages(doc, title: str, max_chars: int = 1000) -> list[Chunk]:
+    """Chunks for an extracted PDF (`memdex.extract.Document`), never crossing a page.
+
+    PDF text is never parsed as Markdown: a line that happens to start with `# ` is a line of text, not a
+    heading, and font sizes are not reliable enough to infer headings (runbook 4.8 D1). Blocks are the
+    paragraphs extraction left separated by a blank line within each page's line range.
+    """
+    lines = doc.text.splitlines()
+    chunks: list[Chunk] = []
+    for page in doc.pages:
+        if page.kind != "text":
+            continue
+        blocks: list[_Block] = []
+        cur: list[str] = []
+        first = 0
+        # start_line is the `[page N of M]` marker; the content follows it
+        for lineno in range(page.start_line + 1, page.end_line + 1):
+            line = lines[lineno - 1]
+            if line.strip():
+                if not cur:
+                    first = lineno
+                cur.append(line)
+            elif cur:
+                blocks.append(_Block(cur, first, lineno - 1))
+                cur = []
+        if cur:
+            blocks.append(_Block(cur, first, page.end_line))
+        if blocks:
+            chunks.extend(_pack(f"{title} > {page_label(page.number, doc.page_count)}", blocks, max_chars, page.number))
+    return chunks
+
+
+def _make_chunk(heading_path: str, group: list[_Block], page: int = 0) -> Chunk:
     body = "\n\n".join(b.text for b in group)
     return Chunk(
         text=f"{heading_path}\n\n{body}",
         heading_path=heading_path,
         start_line=group[0].start,
         end_line=group[-1].end,
+        page=page,
     )

@@ -1,15 +1,18 @@
 """Projects = folders under data_dir/sources, created and filled through the web UI.
 
 The UI never edits anything outside data_dir/sources. Sub-folders are plain folders; nesting is allowed.
-Only md/txt are accepted until Milestone 7 adds PDF/Word/Excel extraction.
+md, txt and pdf are accepted; Word and Excel need extractors that do not exist yet.
 """
 
 from __future__ import annotations
 
 import re
+import sys
+import traceback
 from pathlib import Path
 
 from memdex.config import PROJECT_TYPES, Config
+from memdex.extract import ExtractError, PdfSupportMissing, extract_pdf, pdf_internal_message
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,62}$")
 FILENAME = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,150}$")
@@ -17,7 +20,11 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 class ProjectError(ValueError):
-    pass
+    """A refused request. `status` is the HTTP status the UI reports (4xx: the user can fix it)."""
+
+    def __init__(self, message: str, status: int = 400, code: str = "") -> None:
+        super().__init__(message)
+        self.message, self.status, self.code = message, status, code
 
 
 def validate_name(name: str, what: str = "project") -> str:
@@ -41,8 +48,12 @@ def validate_filename(filename: str) -> str:
         raise ProjectError(f"invalid file name: {filename!r}")
     ext = Path(name).suffix.lower().lstrip(".")
     if ext not in PROJECT_TYPES:
-        accepted = ", ".join("." + t for t in PROJECT_TYPES)
-        raise ProjectError(f"only {accepted} files are accepted today ({name}); PDF/Word/Excel come in Milestone 7")
+        exts = ["." + t for t in PROJECT_TYPES]
+        accepted = ", ".join(exts[:-1]) + f" and {exts[-1]}"
+        raise ProjectError(
+            f"{name}: MemDex reads {accepted} files. Save it as PDF or plain text and add that. (Word and Excel support is planned.)",
+            415, "unsupported_type",
+        )
     return name
 
 
@@ -88,10 +99,23 @@ def save_upload(cfg: Config, project: str, folder: str, filename: str, data: byt
         raise ProjectError(f"project not found: {project}")
     rel_folder = validate_folder(folder)
     name = validate_filename(filename)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise ProjectError(f"{name} is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    is_pdf = name.lower().endswith(".pdf")
+    if not is_pdf and len(data) > MAX_UPLOAD_BYTES:
+        raise ProjectError(f"{name} is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB", 413, "too_large")
     if not data.strip():
         raise ProjectError(f"{name} is empty")
+    warnings: list[dict] = []
+    if is_pdf:
+        # Checked BEFORE anything is written: a PDF that would only be skipped at ingest must not land in the project.
+        try:
+            warnings = list(extract_pdf(data, name).warnings)
+        except ExtractError as exc:
+            raise ProjectError(exc.message, exc.status, exc.code) from None
+        except PdfSupportMissing:
+            raise  # server side (503) for the whole request; the server checks this before writing anything
+        except Exception as exc:  # noqa: BLE001 - an unexpected PDF reader fault is this file's 500, not the whole request's
+            traceback.print_exc(file=sys.stderr)
+            raise ProjectError(pdf_internal_message(name, exc), 500, "pdf_internal") from None
     target = (base / rel_folder / name) if rel_folder else (base / name)
     target.parent.mkdir(parents=True, exist_ok=True)
     replaced = target.exists()
@@ -104,4 +128,5 @@ def save_upload(cfg: Config, project: str, folder: str, filename: str, data: byt
         "path": str(target),
         "bytes": len(data),
         "replaced": replaced,
+        "warnings": warnings,
     }

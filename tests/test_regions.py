@@ -147,3 +147,107 @@ def test_show_rejects_what_it_cannot_address(tmp_path, fake_embedder):
         show(coll, "guide.md", chunk=99)
     with pytest.raises(RegionError, match="not in the index"):
         show(coll, "missing.md")
+
+
+# ---- PDF pages (Milestone 7): sections are pages, `show` re-reads the PDF through the same extractor -------
+
+from memdex.config import load_config
+from memdex.ingest import run_ingest
+from pdf_fixtures import good, locked_pdf, text_pdf
+
+
+def _pdf_index(tmp_path, emb, pages=None):
+    docs = tmp_path / "docs"
+    docs.mkdir(exist_ok=True)
+    pdf = docs / "guide.pdf"
+    pdf.write_bytes(text_pdf(pages or [good("alpha"), good("bravo"), good("charlie")]))
+    cfg_path = tmp_path / "memdex.yaml"
+    cfg_path.write_text(
+        "index_dir: .index\nmodel_dir: models\ndata_dir: data\nsources:\n  - path: docs\n    name: d\n    types: [pdf]\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, emb, client)
+    return store.get_collection(client), pdf
+
+
+def test_pdf_outline_lists_one_section_per_page_with_page_numbers(tmp_path, fake_embedder):
+    coll, _ = _pdf_index(tmp_path, fake_embedder)
+    secs = outline(coll, "guide.pdf")
+    assert [s.title for s in secs] == ["page 1 of 3", "page 2 of 3", "page 3 of 3"]
+    assert [(s.page_start, s.page_end) for s in secs] == [(1, 1), (2, 2), (3, 3)]
+    text = as_outline_text("guide.pdf", secs)
+    assert "page    2" in text and "page 2 of 3" in text
+
+
+def test_pdf_show_by_heading_returns_that_page_only(tmp_path, fake_embedder):
+    coll, _ = _pdf_index(tmp_path, fake_embedder)
+    region = show(coll, "guide.pdf", heading="page 2 of 3")
+    assert "bravo ferries" in region.text and "alpha" not in region.text and "charlie" not in region.text
+    assert (region.page_start, region.page_end) == (2, 2) and region.stale is False
+    from memdex.regions import as_region_text
+    assert "(page 2, lines" in as_region_text(region)
+    # "page 1" must not match "page 12": the label carries the total, and 'page 1 of 3' is distinct
+    assert show(coll, "guide.pdf", heading="page 1 of").heading_path.endswith("page 1 of 3")
+
+
+def test_pdf_show_whole_file_and_lines_report_pages(tmp_path, fake_embedder):
+    coll, _ = _pdf_index(tmp_path, fake_embedder)
+    whole = show(coll, "guide.pdf", max_chars=0)
+    assert (whole.page_start, whole.page_end) == (1, 3) and whole.text.startswith("[page 1 of 3]")
+    assert whole.end_line == len(whole.text.splitlines())
+
+
+def test_pdf_show_is_stale_after_the_file_is_replaced(tmp_path, fake_embedder):
+    coll, pdf = _pdf_index(tmp_path, fake_embedder)
+    pdf.write_bytes(text_pdf([good("alpha"), good("DIFFERENT"), good("charlie")]))
+    assert show(coll, "guide.pdf", heading="page 2 of 3").stale is True
+
+
+def test_pdf_that_is_now_encrypted_raises_region_error_with_the_message(tmp_path, fake_embedder):
+    coll, pdf = _pdf_index(tmp_path, fake_embedder)
+    pdf.write_bytes(locked_pdf("pw"))
+    with pytest.raises(RegionError) as err:
+        show(coll, "guide.pdf", heading="page 2 of 3")
+    assert "guide.pdf is password-protected" in str(err.value)
+
+
+def test_markdown_show_hashes_a_bom_file_the_way_ingest_does(tmp_path, fake_embedder):
+    """The BOM mismatch (ingest read utf-8-sig, show read utf-8) made every BOM file look stale."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "bom.md").write_bytes(b"\xef\xbb\xbf# Title\n\nbody text\n")
+    cfg_path = tmp_path / "memdex.yaml"
+    cfg_path.write_text("index_dir: .index\nmodel_dir: models\ndata_dir: data\nsources:\n  - path: docs\n    name: d\n", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, fake_embedder, client)
+    region = show(store.get_collection(client), "bom.md", max_chars=0)
+    assert region.stale is False and region.text.startswith("# Title")
+
+
+def test_pdf_show_with_pymupdf_missing_is_a_region_error_not_a_traceback(tmp_path, fake_embedder, monkeypatch):
+    import sys
+    from memdex.extract import PDF_SUPPORT_MESSAGE
+    coll, _ = _pdf_index(tmp_path, fake_embedder)
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    with pytest.raises(RegionError) as err:
+        show(coll, "guide.pdf", heading="page 2 of 3")
+    assert str(err.value) == PDF_SUPPORT_MESSAGE
+
+
+def test_pdf_show_with_an_unexpected_reader_fault_is_a_region_error(tmp_path, fake_embedder, monkeypatch):
+    from memdex import extract
+    coll, _ = _pdf_index(tmp_path, fake_embedder)
+
+    def boom(data, name):
+        raise RuntimeError("mupdf blew up")
+
+    monkeypatch.setattr(extract, "extract_pdf", boom)
+    with pytest.raises(RegionError) as err:
+        show(coll, "guide.pdf", heading="page 2 of 3")
+    assert str(err.value) == (
+        "MemDex could not read guide.pdf because of an internal error (RuntimeError: mupdf blew up). "
+        "This is a MemDex fault, not a problem with your file."
+    )

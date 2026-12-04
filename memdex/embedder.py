@@ -13,6 +13,14 @@ from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_
 
 MODEL_NAME = "all-MiniLM-L6-v2"
 DIMENSIONS = 384
+try:
+    from importlib.metadata import version as _dist_version
+    _CHROMA = _dist_version("chromadb")
+except Exception:  # not installed as a distribution: say so rather than guess
+    _CHROMA = "unknown"
+# Stored in the index manifest: a different model means a full rebuild. ASOH's rule (G-008): chromadb is in the
+# id because its ONNX runner computes the vectors, so a pin upgrade must rebuild too, before K1's first manifest.
+MODEL_ID = f"{MODEL_NAME}/{DIMENSIONS}/chromadb-{_CHROMA}"
 MAX_TOKENS = 256  # longer text is silently truncated by the model — counted, not hidden
 _FILES = ("config.json", "model.onnx", "special_tokens_map.json", "tokenizer_config.json", "tokenizer.json", "vocab.txt")
 
@@ -28,6 +36,8 @@ def model_present(model_dir: Path) -> bool:
 
 
 class Embedder:
+    MODEL_ID = MODEL_ID
+
     def __init__(self, model_dir: Path) -> None:
         self.model_dir = Path(model_dir)
         self.model_path = self.model_dir / MODEL_NAME

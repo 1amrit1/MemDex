@@ -67,17 +67,22 @@ def test_source_name_defaults_to_folder_and_projects_are_appended(tmp_path):
     assert cfg.sources[1].kind == "project" and cfg.sources[1].default_collection == "docs"
 
 
-@pytest.mark.parametrize("declared,named", [("pdf", ".pdf"), (".PDF", ".pdf"), ("xlsx", ".xlsx"), ("docx", ".docx")])
+@pytest.mark.parametrize("declared,named", [("xlsx", ".xlsx"), (".XLSX", ".xlsx"), ("docx", ".docx")])
 def test_unreadable_source_type_is_refused(tmp_path, declared, named):
     with pytest.raises(ConfigError) as err:
         load_config(_write(tmp_path, f"sources:\n  - path: docs\n    types: [{declared}]\n"))
-    assert named in str(err.value) and "source #1" in str(err.value) and "Milestone 7" in str(err.value)
+    assert named in str(err.value) and "source #1" in str(err.value) and "Word and Excel support is planned" in str(err.value)
 
 
 def test_mixed_types_name_only_the_unreadable_one(tmp_path):
     with pytest.raises(ConfigError) as err:
-        load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, pdf]\n"))
-    assert ".pdf" in str(err.value) and "(supported: .md, .txt)" in str(err.value)
+        load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, xlsx]\n"))
+    assert ".xlsx" in str(err.value) and "(supported: .md, .txt, .pdf)" in str(err.value)
+
+
+def test_pdf_is_a_supported_source_type(tmp_path):
+    cfg = load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, .PDF]\n"))
+    assert cfg.sources[0].types == ("md", "pdf")
 
 
 def test_supported_types_are_normalised_and_default_stays_md(tmp_path):

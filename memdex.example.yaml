@@ -9,7 +9,9 @@
 sources:
   - path: C:\Users\you\Documents\notes
     name: notes          # the "project" name shown in the UI and stored on every chunk (default: folder name)
-    types: [md]          # md, txt today; pdf, xlsx, docx are refused at load until Milestone 7
+    types: [md]          # md, txt and pdf are readable; add pdf here to index PDFs (text-layer PDFs only, no OCR).
+                         # xlsx and docx are refused at load: Word and Excel support is planned.
+                         # A PDF over 50 MB or 500 pages, scanned, encrypted or damaged is skipped with a warning.
     include: ["**"]
     exclude: [".claude/**", "_BACKUPS/**"]
     collections:         # first match wins; no match -> references

@@ -1,6 +1,14 @@
 """Walk the configured sources, chunk every file, embed the chunks locally, and write them to the store.
 
-Milestones 1-2 rebuild the whole index on each run. Incremental (hash-based) re-indexing is Milestone 3.
+Milestone 3: ingest is INCREMENTAL by default. Every file is read and hashed first, and only files whose
+fingerprint changed are re-embedded; files that were deleted or are no longer included are purged. A FULL
+rebuild happens on `--full`, when there is no index, or when the index manifest (chunker/extractor code,
+chunk size, embedding model, schema) differs from what this run would build. Orphan HNSW folders left by
+rebuilds are pruned. The oracle for all of it: an incremental index equals a full rebuild of the same tree.
+
+A file that cannot be indexed (an image-only PDF, a locked one) is skipped with a WARNING, never an
+exception: the run continues, and the report carries the message to show (runbook 4.8 D13/D16). The one
+failure that is not per-file, PyMuPDF being absent, is checked before anything is purged or wiped.
 """
 
 from __future__ import annotations
@@ -14,12 +22,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from memdex.chunker import chunk_markdown, doc_date, is_superseded
+from memdex import chunker, extract, store
+from memdex.chunker import chunk_markdown, chunk_pages, doc_date, is_superseded
 from memdex.config import Config, Source
 from memdex.embedder import Embedder, ModelMissing
-from memdex import store
+from memdex.extract import ExtractError, PdfSupportMissing, extractor_version, pdf_available, read_document
 
 BATCH = 64
+INDEX_SCHEMA = 2  # bump when chunk metadata or the id scheme changes: forces exactly one full rebuild
+COMPACT_HINT = 0.25  # `status` recommends --full when HNSW deletes (tombstones, never reused) exceed this share
 
 
 class NothingToIngest(RuntimeError):
@@ -30,13 +41,26 @@ class NothingToIngest(RuntimeError):
 class IngestReport:
     files: int = 0
     chunks: int = 0
-    truncated: int = 0
+    truncated: int = 0  # chunks embedded THIS run that the model truncated
     by_collection: Counter = field(default_factory=Counter)
     by_project: Counter = field(default_factory=Counter)
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    warnings: list[dict] = field(default_factory=list)  # [{rel_path, path, status, code, message}]
     seconds: float = 0.0
     max_chars: int = 0
     finished_at: str = ""
+    mode: str = "full"  # "incremental" | "full"
+    reason: str = ""  # why a full rebuild happened ("" when incremental)
+    files_new: int = 0
+    files_changed: int = 0
+    files_unchanged: int = 0
+    files_purged: int = 0
+    purged: list[dict] = field(default_factory=list)  # [{rel_path, why}], why = deleted | excluded | unreadable
+    chunks_embedded: int = 0
+    chunks_updated: int = 0  # metadata-only updates, no embedding
+    chunks_deleted: int = 0
+    search_config: dict = field(default_factory=dict)
+    orphans: dict = field(default_factory=dict)  # {removed, left, bytes}
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -55,74 +79,337 @@ def discover(source: Source) -> Iterator[tuple[Path, str]]:
             yield path, rel
 
 
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8-sig", errors="replace")
+def _warning(rel: str, path: Path, code: str, status: int, message: str) -> dict:
+    return {"rel_path": rel, "path": str(path), "status": status, "code": code, "message": message}
 
 
-def run_ingest(cfg: Config, embedder: Embedder, client) -> IngestReport:
-    if not cfg.sources:
-        raise NothingToIngest("no sources: add folders to memdex.yaml or create a project in the UI")
-    if not embedder.is_present():  # check before wiping the old index
-        raise ModelMissing(f"embedding model not found in {embedder.model_path} - run: memdex fetch-model")
+def _preflight(cfg: Config) -> None:
+    """Everything that must be true BEFORE anything is purged or the index is wiped."""
+    if any("pdf" in s.types for s in cfg.sources) and not pdf_available():
+        raise PdfSupportMissing()
 
-    started = time.perf_counter()
-    report = IngestReport(max_chars=cfg.max_chars)
-    collection = store.reset_collection(client)
 
-    ids: list[str] = []
-    docs: list[str] = []
-    metas: list[dict] = []
+def _code_hash() -> str:
+    """Fingerprint of the code that decides what a chunk is. Line endings are normalised first: ASOH's tree
+    flips between LF and CRLF (git autocrlf, editors), and a flip alone must not force a full rebuild."""
+    raw = b"".join(Path(m.__file__).read_bytes().replace(b"\r\n", b"\n") for m in (chunker, extract))
+    return hashlib.sha256(raw).hexdigest()[:16]
 
-    def flush() -> None:
-        if ids:
-            collection.add(ids=list(ids), documents=list(docs), metadatas=list(metas), embeddings=embedder.embed(docs))
-            ids.clear(), docs.clear(), metas.clear()
 
+def manifest_for(cfg: Config, embedder_id: str) -> dict:
+    """What an index built by this code, with these settings, would record about itself."""
+    code = _code_hash()
+    return {"schema": INDEX_SCHEMA, "max_chars": cfg.max_chars, "embedder": embedder_id, "code": code}
+
+
+@dataclass
+class PlannedFile:
+    key: str  # chunk-id prefix f"{s_idx}:{rel}"
+    s_idx: int
+    source: Source
+    path: Path
+    rel: str
+    doc: object
+    collection: str
+    fingerprint: dict
+    status: str  # new | changed | unchanged
+    is_pdf: bool = False
+    chunks: list = field(default_factory=list)  # filled only for new / changed files
+
+
+@dataclass
+class IngestPlan:
+    full_reason: str  # "" = incremental
+    files: list[PlannedFile]
+    purge: dict[str, tuple[str, str]]  # key -> (rel, why)
+    stored: dict[str, list[tuple[str, dict]]]  # key -> [(id, meta)], empty in full mode
+    warnings: list[dict]
+    skipped: list[tuple[str, str]]
+    manifest: dict
+    prev_deletes: int = 0
+
+
+def _intact(rows: list[tuple[str, dict]] | None, key: str, fp: dict) -> bool:
+    """A file is unchanged only if its stored rows are exactly key#0..n-1 and every fingerprint field matches."""
+    if not rows:
+        return False
+    n = rows[0][1].get("n_chunks")
+    if not isinstance(n, int) or len(rows) != n:
+        return False
+    if {i for i, _ in rows} != {f"{key}#{k}" for k in range(n)}:
+        return False
+    return all(m.get("n_chunks") == n and all(m.get(k) == v for k, v in fp.items()) for _, m in rows)
+
+
+def _chunk_meta(pf: PlannedFile, ch, i: int) -> dict:
+    text = pf.doc.text
+    meta = {
+        "path": str(pf.path),
+        "rel_path": pf.rel,
+        "source": str(pf.source.path),
+        "project": pf.source.name,
+        "collection": pf.collection,
+        "doc_date": doc_date(text),
+        "superseded": is_superseded(text),
+        "content_hash": pf.doc.content_hash,
+        "heading_path": ch.heading_path,
+        "start_line": ch.start_line,
+        "end_line": ch.end_line,
+        "chunk": i,
+        "n_chunks": len(pf.chunks),
+    }
+    if pf.is_pdf:  # only PDF chunks carry `page` and `extractor`, so Markdown chunks stay exactly as they were
+        meta["page"] = ch.page
+        meta["extractor"] = pf.fingerprint["extractor"]
+    return meta
+
+
+def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> IngestPlan:
+    """Read, hash and classify every file. Writes nothing: `ingest` and `status` share it so they cannot disagree."""
+    want = manifest_for(cfg, embedder_id)
+    have = store.read_manifest(coll) if coll is not None else None
+    if full:
+        full_reason = "--full"
+    elif coll is None:
+        full_reason = "no index"
+    elif have is None:
+        full_reason = "index has no manifest (built before M3)"
+    else:
+        diff = sorted(k for k in want if want[k] != have.get(k))
+        full_reason = "settings changed: " + ", ".join(diff) if diff else ""
+
+    stored: dict[str, list[tuple[str, dict]]] = {}
+    if not full_reason:
+        got = coll.get(include=["metadatas"])
+        for i, m in zip(got["ids"], got["metadatas"]):
+            stored.setdefault(i.rsplit("#", 1)[0], []).append((i, m))
+
+    warnings: list[dict] = []
+    skipped: list[tuple[str, str]] = []
+    unreadable: set[str] = set()
+    files: list[PlannedFile] = []
     for s_idx, source in enumerate(cfg.sources):
         for path, rel in discover(source):
+            key = f"{s_idx}:{rel}"
+            is_pdf = path.suffix.lower() == ".pdf"
             try:
-                text = _read(path)
+                doc = read_document(path)
             except OSError as exc:
-                report.skipped.append((str(path), str(exc)))
+                skipped.append((str(path), str(exc)))
+                unreadable.add(key)
                 continue
-            chunks = chunk_markdown(text, title=rel, max_chars=cfg.max_chars)
-            if not chunks:
-                report.skipped.append((str(path), "no content"))
+            except ExtractError as exc:
+                warnings.append(_warning(rel, path, exc.code, exc.status, exc.message))
+                unreadable.add(key)
                 continue
-
-            coll = source.collection_for(rel)
-            file_meta = {
-                "path": str(path),
-                "rel_path": rel,
-                "source": str(source.path),
-                "project": source.name,
-                "collection": coll,
-                "doc_date": doc_date(text),
-                "superseded": is_superseded(text),
-                "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            except PdfSupportMissing:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad PDF must not strand a half-built index
+                if not is_pdf:
+                    raise
+                warnings.append(_warning(
+                    rel, path, "pdf_internal", 500,
+                    f"MemDex could not read {path.name} because of an internal error ({type(exc).__name__}: {exc}). "
+                    "This is a MemDex fault, not a problem with your file.",
+                ))
+                unreadable.add(key)
+                continue
+            collection = source.collection_for(rel)
+            fp = {
+                "content_hash": doc.content_hash, "collection": collection,
+                "project": source.name, "path": str(path), "source": str(source.path),
             }
-            report.files += 1
-            for i, ch in enumerate(chunks):
-                if embedder.truncated(ch.text):
-                    report.truncated += 1
-                ids.append(f"{s_idx}:{rel}#{i}")
-                docs.append(ch.text)
-                metas.append(
-                    {**file_meta, "heading_path": ch.heading_path, "start_line": ch.start_line, "end_line": ch.end_line, "chunk": i}
-                )
-                report.chunks += 1
-                report.by_collection[coll] += 1
-                report.by_project[source.name] += 1
-                if len(ids) >= BATCH:
-                    flush()
-    flush()
-    report.seconds = time.perf_counter() - started
-    report.finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            if is_pdf:
+                fp["extractor"] = extractor_version()
+            status = "unchanged" if _intact(stored.get(key), key, fp) else ("changed" if key in stored else "new")
+            pf = PlannedFile(key, s_idx, source, path, rel, doc, collection, fp, status, is_pdf)
+            if status != "unchanged":
+                pf.chunks = (chunk_pages(doc, title=rel, max_chars=cfg.max_chars) if is_pdf
+                             else chunk_markdown(doc.text, title=rel, max_chars=cfg.max_chars))
+                if not pf.chunks:
+                    skipped.append((str(path), "no content"))
+                    unreadable.add(key)
+                    continue
+            warnings.extend(_warning(rel, path, w["code"], w["status"], w["message"]) for w in doc.warnings)
+            files.append(pf)
+
+    planned = {pf.key for pf in files}
+    purge: dict[str, tuple[str, str]] = {}
+    for key, rows in stored.items():
+        if key in planned:
+            continue
+        meta = rows[0][1]
+        rel = meta.get("rel_path") or key.split(":", 1)[-1]
+        if key in unreadable:
+            why = "unreadable"
+        elif meta.get("path") and Path(meta["path"]).exists():
+            why = "excluded"
+        else:
+            why = "deleted"
+        purge[key] = (rel, why)
+
+    owner = {i: k for k, rows in stored.items() for i, _ in rows}
+    for pf in files:
+        for i in range(len(pf.chunks)):
+            other = owner.get(f"{pf.key}#{i}")
+            if other not in (None, pf.key):
+                raise RuntimeError(f"chunk id collision: {pf.key}#{i} already belongs to {other}")
+    prev = 0 if full_reason else int((have or {}).get("deletes_since_full") or 0)
+    return IngestPlan(full_reason, files, purge, stored, warnings, skipped, want, prev)
+
+
+def save_report(cfg: Config, report: IngestReport) -> None:
     try:
         cfg.last_ingest_path.write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8")
     except OSError:
         pass  # the report is a convenience for the UI, never a reason to fail an ingest
+
+
+def _batches(items: list, n: int = BATCH):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
+
+
+def run_ingest(cfg: Config, embedder: Embedder, client, full: bool = False) -> IngestReport:
+    if not cfg.sources:
+        raise NothingToIngest("no sources: add folders to memdex.yaml or create a project in the UI")
+    if not embedder.is_present():  # check before touching the old index
+        raise ModelMissing(f"embedding model not found in {embedder.model_path} - run: memdex fetch-model")
+
+    _preflight(cfg)
+
+    started = time.perf_counter()
+    report = IngestReport(max_chars=cfg.max_chars)
+    report.orphans = store.prune_orphan_segments(cfg.index_dir)
+    coll = store.get_collection(client)
+    embedder_id = getattr(embedder, "MODEL_ID", type(embedder).__name__)
+    plan = plan_ingest(cfg, coll, embedder_id, full)  # every read happens before the first write
+    report.mode, report.reason = ("full", plan.full_reason) if plan.full_reason else ("incremental", "")
+    report.warnings, report.skipped = plan.warnings, plan.skipped
+    if plan.full_reason:  # the ONLY wipe, after every file has been read
+        coll = store.reset_collection(client)
+    report.search_config = store.ensure_search_config(coll)
+
+    # 1. purge files that are gone, no longer included, or unreadable (a full rebuild would drop them too)
+    purge_ids = [i for key in plan.purge for i, _ in plan.stored[key]]
+    for batch in _batches(purge_ids, 500):
+        coll.delete(ids=batch)
+    report.chunks_deleted += len(purge_ids)
+    report.files_purged = len(plan.purge)
+    report.purged = [{"rel_path": rel, "why": why} for rel, why in plan.purge.values()]
+
+    # 2. changed files: compare ordinal by ordinal against what is stored
+    old_docs: dict[str, str] = {}
+    changed_ids = [i for pf in plan.files if pf.status == "changed" for i, _ in plan.stored[pf.key]]
+    for batch in _batches(changed_ids, 500):
+        got = coll.get(ids=batch, include=["documents"])
+        old_docs.update(zip(got["ids"], got["documents"]))
+
+    ids: list[str] = []
+    docs: list[str] = []
+    metas: list[dict] = []
+    upd_ids: list[str] = []
+    upd_metas: list[dict] = []
+
+    def flush() -> None:
+        # upsert, never add: Chroma's add of an existing id drops the record (I21), and upserts leave no
+        # HNSW tombstone while deletes do (I17/I18)
+        if ids:
+            coll.upsert(ids=list(ids), documents=list(docs), metadatas=list(metas), embeddings=embedder.embed(docs))
+            report.chunks_embedded += len(ids)
+            ids.clear(), docs.clear(), metas.clear()
+
+    def flush_updates() -> None:
+        if upd_ids:
+            coll.update(ids=list(upd_ids), metadatas=list(upd_metas))
+            report.chunks_updated += len(upd_ids)
+            upd_ids.clear(), upd_metas.clear()
+
+    def queue(cid: str, text: str, meta: dict) -> None:
+        if embedder.truncated(text):
+            report.truncated += 1
+        ids.append(cid), docs.append(text), metas.append(meta)
+        if len(ids) >= BATCH:
+            flush()
+
+    for pf in plan.files:
+        if pf.status == "unchanged":
+            n = plan.stored[pf.key][0][1]["n_chunks"]
+            report.files_unchanged += 1
+            report.chunks += n
+            report.by_collection[pf.collection] += n
+            report.by_project[pf.source.name] += n
+        else:
+            report.files_new += pf.status == "new"
+            report.files_changed += pf.status == "changed"
+            report.chunks += len(pf.chunks)
+            report.by_collection[pf.collection] += len(pf.chunks)
+            report.by_project[pf.source.name] += len(pf.chunks)
+            old = dict(plan.stored.get(pf.key, ()))
+            for i, ch in enumerate(pf.chunks):
+                cid = f"{pf.key}#{i}"
+                meta = _chunk_meta(pf, ch, i)
+                stale_keys = cid in old and bool(set(old[cid]) - set(meta))
+                if cid in old and old_docs.get(cid) == ch.text and not stale_keys:
+                    if old[cid] != meta:  # same text: the vector stays, only the metadata moves
+                        upd_ids.append(cid), upd_metas.append(meta)
+                        if len(upd_ids) >= BATCH:
+                            flush_updates()
+                else:
+                    if stale_keys:  # update() merges keys, so a key the new metadata lacks would survive
+                        coll.delete(ids=[cid])
+                        report.chunks_deleted += 1
+                    queue(cid, ch.text, meta)
+            keep = {f"{pf.key}#{k}" for k in range(len(pf.chunks))}
+            extra = [i for i in old if i not in keep]
+            for batch in _batches(extra, 500):
+                coll.delete(ids=batch)
+            report.chunks_deleted += len(extra)
+        report.files += 1
+    flush()
+    flush_updates()
+
+    # Last, so a crashed full rebuild leaves no manifest and the next run starts over.
+    deletes = 0 if plan.full_reason else plan.prev_deletes + report.chunks_deleted
+    store.write_manifest(coll, {**plan.manifest, "deletes_since_full": deletes})
+    report.seconds = time.perf_counter() - started
+    report.finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    save_report(cfg, report)
     return report
+
+
+def index_status(cfg: Config, coll) -> dict:
+    """What the next `ingest` would do, from the same plan `ingest` uses. Read-only."""
+    from memdex import embedder as embedder_module  # looked up at call time: tests and the CLI swap the class
+
+    plan = plan_ingest(cfg, coll, embedder_module.Embedder.MODEL_ID)
+    by_status = {s: sorted(pf.rel for pf in plan.files if pf.status == s) for s in ("new", "changed", "unchanged")}
+    purged = {why: sorted(rel for rel, w in plan.purge.values() if w == why) for why in ("deleted", "excluded", "unreadable")}
+    chunks = coll.count()
+    indexed = len(plan.stored) if not plan.full_reason else store.summarize(coll)["files"]
+    deletes = int((store.read_manifest(coll) or {}).get("deletes_since_full") or 0)
+    seg = store.vector_segment_folders(cfg.index_dir)
+    ef = ((coll.configuration or {}).get("hnsw") or {}).get("ef_search")
+    return {
+        "index_dir": str(cfg.index_dir),
+        "mode": "full" if plan.full_reason else "incremental",
+        "full_reason": plan.full_reason,
+        "files": {
+            "indexed": indexed,
+            "to_index": len(plan.files),
+            "unchanged": len(by_status["unchanged"]),
+            "changed": [] if plan.full_reason else by_status["changed"],
+            "new": [] if plan.full_reason else by_status["new"],
+            "deleted": purged["deleted"], "excluded": purged["excluded"], "unreadable": purged["unreadable"],
+        },
+        "chunks": chunks,
+        "orphans": {"known": seg["known"], "count": len(seg["orphan"]), "bytes": seg["orphan_bytes"], "names": seg["orphan"],
+                    "foreign": store.foreign_folders(cfg.index_dir, seg["orphan"])},
+        "search": {"ef_search": ef, "wanted": dict(store.SEARCH_CONFIG)},
+        "deletes_since_full": deletes,
+        "compact_recommended": deletes > COMPACT_HINT * max(chunks, 1),
+        "last_ingest": last_ingest(cfg),
+    }
 
 
 def last_ingest(cfg: Config) -> dict | None:

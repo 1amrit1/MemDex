@@ -91,30 +91,68 @@ def fetch_model(config: Optional[str] = ConfigOpt) -> None:
 
 
 @app.command()
-def ingest(config: Optional[str] = ConfigOpt) -> None:
-    """Rebuild the index from all configured sources and UI projects (offline)."""
+def ingest(
+    full: bool = typer.Option(False, "--full", help="Re-embed everything (also clears HNSW tombstones)"),
+    config: Optional[str] = ConfigOpt,
+) -> None:
+    """Update the index from all configured sources and UI projects: only changed files are re-embedded (offline)."""
     block_network()
     from memdex import store
     from memdex.embedder import Embedder, ModelMissing
-    from memdex.ingest import NothingToIngest, run_ingest
+    from memdex.extract import PdfSupportMissing
+    from memdex.ingest import NothingToIngest, run_ingest, save_report
 
     cfg = _config(config)
     try:
-        report = run_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.index_dir))
-    except (ModelMissing, NothingToIngest) as exc:
+        report = run_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.index_dir), full=full)
+    except (ModelMissing, NothingToIngest, PdfSupportMissing) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1)
 
+    # A rebuild leaves its old HNSW folder behind, and on Windows this process still holds it open (LIVE READ
+    # P1-07 I19: PermissionError WinError 32). Closing every Chroma client in the process lets it go (I20),
+    # so prune again now. No local reference to the client or collection is kept above, by design.
+    store.release_clients()
+    post = store.prune_orphan_segments(cfg.index_dir)
+    pre = report.orphans or {}
+    report.orphans = {
+        "removed": list(pre.get("removed", [])) + post.get("removed", []),
+        "left": post.get("left", []),
+        "bytes": pre.get("bytes", 0) + post.get("bytes", 0),
+        "skipped": post.get("skipped", ""),  # ASOH's rule: a skipped prune says why, never silently
+    }
+    save_report(cfg, report)
+
+    # Warnings go to stderr so stdout stays the report. Exit stays 0: the run completed, the file was skipped.
+    for w in report.warnings:
+        typer.secho(f"warning: {w['message']}", fg="yellow", err=True)
     typer.echo(f"index:     {cfg.index_dir}")
-    typer.echo(f"files:     {report.files}")
-    typer.echo(f"chunks:    {report.chunks}  (max_chars {cfg.max_chars}; truncated at 256 tokens: {report.truncated})")
+    typer.echo("mode:      " + ("incremental" if report.mode == "incremental" else f"full - {report.reason}"))
+    typer.echo(
+        f"files:     {report.files}  (new {report.files_new} · changed {report.files_changed} · "
+        f"unchanged {report.files_unchanged} · purged {report.files_purged})"
+    )
+    typer.echo(
+        f"chunks:    {report.chunks}  (max_chars {cfg.max_chars}; embedded {report.chunks_embedded} · "
+        f"metadata only {report.chunks_updated} · deleted {report.chunks_deleted}; "
+        f"truncated at 256 tokens: {report.truncated} of those embedded)"
+    )
     for name, n in sorted(report.by_collection.items()):
         typer.echo(f"  {name:<12}{n}")
     typer.echo("projects:")
     for name, n in sorted(report.by_project.items()):
         typer.echo(f"  {name:<24}{n}")
+    for p in report.purged:
+        typer.echo(f"purged:    {p['rel_path']} - {p['why']}")
     for path, reason in report.skipped:
         typer.echo(f"skipped:   {path} - {reason}")
+    o = report.orphans
+    if o.get("removed") or o.get("left"):
+        typer.echo(f"orphans:   removed {len(o.get('removed', []))} HNSW folders ({o.get('bytes', 0) / 1e6:.1f} MB); left {len(o.get('left', []))}")
+    if o.get("skipped"):
+        typer.echo(f"orphans:   not pruned - {o['skipped']}")
+    if report.mode == "incremental" and not (report.chunks_embedded or report.chunks_updated or report.chunks_deleted):
+        typer.echo("up to date: nothing re-embedded")
     typer.echo(f"time:      {report.seconds:.1f}s")
 
 
@@ -142,13 +180,81 @@ def stats(config: Optional[str] = ConfigOpt) -> None:
         typer.secho(f"note: {s['chunks_without_project']} chunks predate projects - run: memdex ingest", fg="yellow")
 
 
+def _capped(label: str, rels: list[str]) -> None:
+    for rel in rels[:20]:
+        typer.echo(f"  {label:<10} {rel}")
+    if len(rels) > 20:
+        typer.echo(f"  {label:<10} ... and {len(rels) - 20} more (--json lists all)")
+
+
+@app.command()
+def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable output"), config: Optional[str] = ConfigOpt) -> None:
+    """What the next ingest would change, orphan folders and ef_search. Read-only: writes nothing (offline)."""
+    block_network()
+    from memdex import store
+    from memdex.extract import PdfSupportMissing
+    from memdex.ingest import index_status
+
+    cfg = _config(config)
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    if coll is None:
+        typer.echo("index is empty - run: memdex ingest")
+        raise typer.Exit(1)
+    try:
+        st = index_status(cfg, coll)
+    except PdfSupportMissing as exc:
+        typer.secho(str(exc), fg="red", err=True)
+        raise typer.Exit(1)
+    if json_out:
+        typer.echo(json.dumps(st, ensure_ascii=True, indent=2))
+        return
+    f = st["files"]
+    typer.echo(f"index:       {st['index_dir']}")
+    typer.echo("next ingest: " + ("incremental" if st["mode"] == "incremental" else f"FULL REBUILD - {st['full_reason']}"))
+    if st["mode"] == "incremental":
+        typer.echo(
+            f"files:       {f['indexed']} indexed · unchanged {f['unchanged']} · changed {len(f['changed'])} · new {len(f['new'])} · "
+            f"to purge {len(f['deleted']) + len(f['excluded']) + len(f['unreadable'])} "
+            f"(deleted {len(f['deleted'])}, no longer included {len(f['excluded'])}, unreadable {len(f['unreadable'])})"
+        )
+        _capped("changed", f["changed"])
+        _capped("new", f["new"])
+        _capped("deleted", f["deleted"])
+        _capped("excluded", f["excluded"])
+        _capped("unreadable", f["unreadable"])
+    else:
+        typer.echo(f"files:       {f['indexed']} indexed now · {f['to_index']} would be indexed")
+    o = st["orphans"]
+    # Same rule as the prune: a folder holding other files is kept, and one still open in a running UI is
+    # kept until it is released, so promise only what the prune does.
+    held = "unless a running process still holds one open"
+    if not o["count"]:
+        note = ""
+    elif o["foreign"]:
+        note = (f" - an ingest removes {o['count'] - len(o['foreign'])} ({held}); "
+                f"{len(o['foreign'])} hold other files and are left")
+    else:
+        note = f" - an ingest removes them ({held})"
+    if not o.get("known", True):
+        typer.echo("orphans:     unknown - the catalogue lists no vector segment, so none is called an orphan")
+    else:
+        typer.echo(f"orphans:     {o['count']} HNSW folders ({o['bytes'] / 1e6:.1f} MB)" + note)
+    wanted = st["search"]["wanted"] or "Chroma default"
+    typer.echo(f"search:      ef_search {st['search']['ef_search']} (wanted: {wanted})")
+    pct = 100 * st["deletes_since_full"] / max(st["chunks"], 1)
+    hint = " - run: memdex ingest --full" if st["compact_recommended"] else ""
+    typer.echo(f"tombstones:  {st['deletes_since_full']} deleted since the last full rebuild ({pct:.0f}% of {st['chunks']}){hint}")
+    li = st["last_ingest"]
+    typer.echo("last ingest: " + (f"{li.get('finished_at')} ({li.get('mode', 'full')}, {li.get('seconds')}s)" if li else "no record yet"))
+
+
 @app.command()
 def search(
     query: list[str] = typer.Argument(..., help="The question (quotes optional)"),
     k: int = typer.Option(5, "-k", "--k", help="How many chunks"),
     collection: Optional[str] = typer.Option(None, "--collection", "-C", help="rules, status, projects, references, archive, docs ..."),
     project: Optional[str] = typer.Option(None, "--project", "-p", help="Limit to one project / source name"),
-    superseded: bool = typer.Option(False, "--superseded", help="Include chunks from files marked SUPERSEDED"),
+    superseded: bool = typer.Option(False, "--superseded", "--archive", help="Include the archive collection and files marked SUPERSEDED"),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable output (for Claude Code)"),
     context: bool = typer.Option(False, "--context", help="Markdown block ready to paste into an assistant"),
     config: Optional[str] = ConfigOpt,

@@ -33,7 +33,7 @@ table{border-collapse:collapse;width:100%} th,td{text-align:left;padding:6px 8px
 .kv div{background:var(--bg);border-radius:6px;padding:8px 10px;overflow-wrap:anywhere}
 .kv b{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;font-weight:600}
 .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
-.msg{margin:8px 0;color:var(--mut)} .msg.bad{color:var(--bad)} .msg.ok{color:var(--ok)}
+.msg{margin:8px 0;color:var(--mut)} .msg.bad{color:var(--bad)} .msg.ok{color:var(--ok)} .msg.warn{color:var(--warn)}
 .chip{display:inline-block;background:var(--chip);border-radius:999px;padding:1px 8px;font-size:12px;margin-right:4px}
 code{font-size:12.5px}
 .small{font-size:12px;color:var(--mut)}
@@ -55,7 +55,7 @@ code{font-size:12.5px}
       <select id="s-collection"><option value="">all collections</option></select>
       <select id="s-project"><option value="">all projects</option></select>
       <select id="s-k"><option>5</option><option>10</option><option>20</option></select>
-      <label class="chk"><input type="checkbox" id="s-superseded"> include superseded</label>
+      <label class="chk"><input type="checkbox" id="s-superseded"> include archive / superseded</label>
       <button class="pri" id="s-go">Search</button>
       <button id="s-copy" disabled title="Copy all results as a Markdown block to paste into Claude">Copy as context</button>
       <button id="s-dl" disabled title="Save the same Markdown as a .md file to attach to a conversation">Download as file</button>
@@ -89,11 +89,11 @@ code{font-size:12.5px}
   <div class="card">
     <h2>3 · Files</h2>
     <div class="row">
-      <input type="file" id="u-files" multiple accept=".md,.txt,.MD,.TXT">
+      <input type="file" id="u-files" multiple accept=".md,.txt,.pdf,.MD,.TXT,.PDF">
       <label class="chk"><input type="checkbox" id="u-reindex" checked> re-index after upload</label>
       <button class="pri" id="u-go">Upload</button>
     </div>
-    <div class="small">Accepted today: <b>.md</b> and <b>.txt</b> (max 10 MB each). PDF, Word and Excel arrive in Milestone 7. Re-index rebuilds the whole index (incremental re-index is Milestone 3).</div>
+    <div class="small">Accepted: <b>.md</b> and <b>.txt</b> (max 10 MB each) and <b>.pdf</b> (max 50 MB and 500 pages; it needs a text layer, there is no OCR). Word and Excel support is planned. Re-index updates only the files that changed.</div>
     <div id="u-msg" class="msg"></div>
     <div id="u-results"></div>
   </div>
@@ -112,9 +112,19 @@ code{font-size:12.5px}
     <p class="small" id="h-setup-note"></p>
     <p><b>Option A — a line in your CLAUDE.md</b> (Claude Code calls the CLI through its shell; works today):</p>
     <div class="row"><button data-copy="h-claude-md">Copy</button></div><pre id="h-claude-md"></pre>
-    <p><b>Option B — a hook that injects matching rules on every prompt</b> (Milestone 4 finishes the `--hook` flag; the config shape is final):</p>
+    <p><b>Option B — a hook that injects matching rules on every prompt</b> (built; the button below adds it to a Claude Code settings file for you):</p>
     <p class="small" id="h-hook-where"></p>
     <div class="row"><button data-copy="h-hook-json">Copy</button></div><pre id="h-hook-json"></pre>
+    <div class="row" id="h-hook-ctl">
+      <label>Folder <select id="h-hook-folder"></select></label>
+      <input id="h-hook-other" placeholder="C:\path\to\your\project" style="display:none;min-width:24em">
+      <label><input type="radio" name="h-hook-file" value="settings.local.json" checked> settings.local.json <span class="small">(this machine only)</span></label>
+      <label><input type="radio" name="h-hook-file" value="settings.json"> settings.json <span class="small">(shared, usually committed to git)</span></label>
+      <label id="h-hook-shared-wrap" style="display:none"><input type="checkbox" id="h-hook-shared-ok"> I want the shared settings.json</label>
+      <button id="h-hook-check">Check</button>
+      <button id="h-hook-write">Add the hook</button>
+    </div>
+    <div id="h-hook-msg" class="msg"></div>
     <p><b>Option C — MCP server</b> for Claude Code and Claude Desktop: <span id="h-mcp" class="small"></span></p>
     <p class="small" id="h-settings-button"></p>
   </div>
@@ -152,11 +162,12 @@ code{font-size:12.5px}
 <section id="tab-ingest">
   <div class="card">
     <div class="row">
-      <button class="pri" id="i-run">Run ingest (rebuild index)</button>
+      <button class="pri" id="i-run">Run ingest (update index)</button>
       <span id="i-state" class="small"></span>
     </div>
-    <div class="small">Reads every configured source and every project, chunks, embeds locally and rewrites the index. Searches during a rebuild may return partial results.</div>
+    <div class="small">Reads every configured source and every project, chunks, embeds locally and updates the index. Only changed files are re-embedded; a full rebuild happens only when settings or the chunker changed.</div>
     <div id="i-msg" class="msg"></div>
+    <div id="i-warn"></div>
     <pre id="i-report" style="display:none"></pre>
   </div>
 </section>
@@ -172,7 +183,9 @@ async function api(path, opts) {
   const r = await fetch(path, opts);
   let data = null;
   try { data = await r.json(); } catch (e) { data = {error: r.statusText}; }
-  if (!r.ok) throw new Error(data.error || r.statusText);
+  // The ingest status poll puts an object here ({status, code, message}); every other route a string.
+  // An upload where nothing was saved has no `error`, only errors[] - one message per refused file.
+  if (!r.ok) throw new Error((data.error && data.error.message) || data.error || (data.errors || []).map((e) => e.error).join(" · ") || r.statusText);
   return data;
 }
 function show(tab) {
@@ -208,7 +221,7 @@ async function doSearch() {
     $("s-results").innerHTML = r.hits.map((h, i) => `
       <div class="hit">
         <h3>${i+1}. ${esc(h.rel_path)} <span class="meta">— ${esc(h.heading_path)}</span></h3>
-        <div class="meta">score ${h.score.toFixed(3)} · lines ${h.start_line}–${h.end_line} · <span class="chip">${esc(h.collection)}</span>${h.project ? `<span class="chip">${esc(h.project)}</span>` : ""}${h.superseded ? ' <span class="chip bad">SUPERSEDED</span>' : ""}${h.doc_date ? ` · ${esc(h.doc_date)}` : ""}</div>
+        <div class="meta">score ${h.score.toFixed(3)} · ${h.page ? "page " + h.page : `lines ${h.start_line}–${h.end_line}`} · <span class="chip">${esc(h.collection)}</span>${h.project ? `<span class="chip">${esc(h.project)}</span>` : ""}${h.superseded ? ' <span class="chip bad">SUPERSEDED</span>' : ""}${h.doc_date ? ` · ${esc(h.doc_date)}` : ""}</div>
         <pre>${esc(h.text)}</pre>
         <div class="meta">${esc(h.path)}</div>
       </div>`).join("") || "<div class='msg'>No chunks matched. Try fewer filters.</div>";
@@ -253,19 +266,23 @@ $("u-mkfolder").onclick = async () => {
 $("u-go").onclick = async () => {
   const project = $("u-project").value, files = $("u-files").files;
   if (!project) { $("u-msg").textContent = "pick or create a project first"; $("u-msg").className = "msg bad"; return; }
-  if (!files.length) { $("u-msg").textContent = "choose at least one .md or .txt file"; $("u-msg").className = "msg bad"; return; }
+  if (!files.length) { $("u-msg").textContent = "choose at least one .md, .txt or .pdf file"; $("u-msg").className = "msg bad"; return; }
   const fd = new FormData(); fd.append("project", project); fd.append("folder", $("u-folder").value); fd.append("reindex", $("u-reindex").checked ? "true" : "false");
   [...files].forEach((f) => fd.append("files", f, f.name));
   $("u-msg").textContent = "uploading…"; $("u-msg").className = "msg"; $("u-go").disabled = true;
   try {
     const r = await api("/api/upload", {method: "POST", body: fd});
-    $("u-results").innerHTML = r.saved.map((s) => `<div class="hit"><b>${esc(s.rel_path)}</b> <span class="meta">${s.bytes} bytes${s.replaced ? " · replaced existing" : ""}</span></div>`).join("")
+    const warned = r.saved.reduce((n, s) => n + (s.warnings || []).length, 0);
+    $("u-results").innerHTML = r.saved.map((s) => `<div class="hit"><b>${esc(s.rel_path)}</b> <span class="meta">${s.bytes} bytes${s.replaced ? " · replaced existing" : ""}</span>${(s.warnings || []).map((w) => `<div class="msg warn">${esc(w.message)}</div>`).join("")}</div>`).join("")
       + r.errors.map((e) => `<div class="hit bad"><b>${esc(e.name)}</b> — ${esc(e.error)}</div>`).join("");
-    $("u-msg").textContent = `${r.saved.length} saved, ${r.errors.length} rejected` + (r.reindex_started ? " · re-index started (see Ingest tab)" : "");
-    $("u-msg").className = r.errors.length ? "msg warn" : "msg ok";
+    $("u-msg").textContent = `${r.saved.length} saved, ${r.errors.length} rejected` + (warned ? `, ${warned} warning(s)` : "") + (r.reindex_started ? " · re-index started (see Ingest tab)" : "");
+    $("u-msg").className = (r.errors.length || warned) ? "msg warn" : "msg ok";
     $("u-files").value = ""; await loadProjects(project);
-    if (r.reindex_started) pollIngest(() => { $("u-msg").textContent += " · index rebuilt"; loadSearchFilters(); });
-  } catch (e) { $("u-msg").textContent = e.message; $("u-msg").className = "msg bad"; }
+    if (r.reindex_started) pollIngest(() => { $("u-msg").textContent += " · index rebuilt"; loadSearchFilters(); }, (msg) => { $("u-msg").textContent += " · re-index failed: " + msg; $("u-msg").className = "msg bad"; });
+  } catch (e) {
+    // A refused upload arrives as an HTTP error with errors[] in the body; show each file's own message.
+    $("u-msg").textContent = e.message; $("u-msg").className = "msg bad";
+  }
   finally { $("u-go").disabled = false; }
 };
 
@@ -306,7 +323,7 @@ async function loadHealth() {
       ["Files / chunks", `${h.files} / ${h.chunks}` + (h.superseded_files ? ` <span class="small">(${h.superseded_files} superseded files)</span>` : "")],
       ["Chunk size (max_chars)", h.max_chars],
       ["Size on disk", `${h.index_size_mb} MB`],
-      ["HNSW folders live / orphan", h.segments.known ? `${h.segments.live.length} / <span class="${h.segments.orphan.length ? "warn" : ""}">${h.segments.orphan.length}</span>` + (h.segments.orphan.length ? ` <span class="small">(${(h.segments.orphan_bytes/1048576).toFixed(1)} MB left by rebuilds — cleanup in M3)</span>` : "") : "unknown"],
+      ["HNSW folders live / orphan", h.segments.known ? `${h.segments.live.length} / <span class="${h.segments.orphan.length ? "warn" : ""}">${h.segments.orphan.length}</span>` + (h.segments.orphan.length ? ` <span class="small">(${(h.segments.orphan_bytes/1048576).toFixed(1)} MB left by a rebuild — a CLI ingest removes them, except folders holding other files or still held open)</span>` : "") : "unknown"],
       ["Last ingest", h.last_ingest ? `${esc(h.last_ingest.finished_at)} · ${h.last_ingest.files} files · ${h.last_ingest.chunks} chunks · ${h.last_ingest.seconds}s` : "no record yet"],
       ["Ingest running now", yes(!h.ingest.running, "no", "YES")],
     ]);
@@ -319,9 +336,65 @@ async function loadHealth() {
     $("h-setup-note").textContent = `Binary: ${st.memdex_exe} · config: ${st.config}`;
     $("h-claude-md").textContent = st.claude_md; $("h-hook-json").textContent = st.hook_json; $("h-hook-where").textContent = st.hook_where;
     $("h-mcp").textContent = st.mcp; $("h-settings-button").textContent = st.settings_button;
+    renderHookTargets(st);
     document.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async () => { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); });
   } catch (e) { kv($("h-conn"), [["Error", esc(e.message), "bad"]]); }
 }
+
+/* ---- the Claude Code settings button (P1-06): the server does every check; this only collects and shows ---- */
+const OTHER = "__other__";
+function renderHookTargets(st) {
+  const sel = $("h-hook-folder"), prev = sel.value;
+  sel.innerHTML = (st.settings_targets || []).map((t) => `<option value="${esc(t.path)}">${esc(t.label)} — ${esc(t.path)}</option>`).join("")
+    + `<option value="${OTHER}">Other folder...</option>`;
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  syncHookControls();
+}
+function hookTarget() {
+  const sel = $("h-hook-folder").value;
+  const file = document.querySelector('input[name="h-hook-file"]:checked').value;
+  return {folder: sel === OTHER ? $("h-hook-other").value.trim() : sel, file, confirm_shared: file === "settings.json" && $("h-hook-shared-ok").checked};
+}
+function syncHookControls() {
+  const shared = document.querySelector('input[name="h-hook-file"]:checked').value === "settings.json";
+  $("h-hook-other").style.display = $("h-hook-folder").value === OTHER ? "" : "none";
+  $("h-hook-shared-wrap").style.display = shared ? "" : "none";
+  $("h-hook-write").disabled = shared && !$("h-hook-shared-ok").checked;
+}
+function hookMsg(cls, lines) { const m = $("h-hook-msg"); m.className = "msg " + cls; m.innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join(""); }
+async function checkHook() {
+  const t = hookTarget();
+  try {
+    const r = await api("/api/settings/hook?folder=" + encodeURIComponent(t.folder) + "&file=" + encodeURIComponent(t.file));
+    const words = {absent: "Not there yet; press Add the hook.", present: "Already there; nothing to do.", conflict: "A different MemDex hook is there: " + (r.existing_command || "")};
+    const lines = [words[r.state] || r.state];
+    if (r.other_state === "present") lines.push("Already in the other settings file of that folder.");
+    if (r.other_state === "conflict") lines.push("The other settings file of that folder has a different MemDex hook.");
+    hookMsg(r.state === "conflict" ? "warn" : "ok", lines.concat(r.warnings || []));
+  } catch (e) { hookMsg("bad", [e.message]); }
+}
+async function writeHook() {
+  const t = hookTarget();
+  if (!confirm("Add the MemDex hook to " + t.folder + "\\.claude\\" + t.file + "? The current file is copied to the backup folder first.")) return;
+  try {
+    const r = await api("/api/settings/hook", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(t)});
+    const lines = [r.message];
+    if (r.changed) {
+      lines.push("Backup: " + (r.backup || "new file, nothing to back up"));
+      lines.push("Undo: " + r.rollback);
+      lines.push("Restart Claude Code in that folder to load it.");
+    }
+    hookMsg("ok", lines.concat(r.warnings || []));
+  } catch (e) { hookMsg("bad", [e.message]); }
+}
+function wireHookControls() {
+  $("h-hook-folder").onchange = syncHookControls;
+  $("h-hook-shared-ok").onchange = syncHookControls;
+  document.querySelectorAll('input[name="h-hook-file"]').forEach((r) => r.onchange = syncHookControls);
+  $("h-hook-check").onclick = checkHook;
+  $("h-hook-write").onclick = writeHook;
+}
+wireHookControls();
 
 /* ---------------- query log ---------------- */
 async function loadLog() {
@@ -356,15 +429,21 @@ $("e-run").onclick = async () => {
 function renderIngest(s) {
   $("i-state").textContent = s.running ? `running since ${s.started}…` : (s.finished ? `last run finished ${s.finished}` : "idle");
   $("i-run").disabled = !!s.running;
-  if (s.error) { $("i-msg").textContent = s.error; $("i-msg").className = "msg bad"; }
+  if (s.error) { $("i-msg").textContent = s.error.message || s.error; $("i-msg").className = "msg bad"; }
+  const warns = (s.report && s.report.warnings) || [];
+  $("i-warn").innerHTML = warns.map((w) => `<div class="msg ${w.status >= 500 ? "bad" : "warn"}"><b>${esc(w.rel_path)}</b> — ${esc(w.message)}</div>`).join("");
   if (s.report) { $("i-report").style.display = "block"; $("i-report").textContent = JSON.stringify(s.report, null, 2); }
 }
 async function loadIngest() { try { renderIngest(await api("/api/ingest/status")); } catch (e) { $("i-msg").textContent = e.message; } }
-function pollIngest(done) {
-  const t = setInterval(async () => { try { const s = await api("/api/ingest/status"); renderIngest(s); if (!s.running) { clearInterval(t); done && done(s); } } catch (e) { clearInterval(t); } }, 1500);
+function pollIngest(done, fail) {
+  // A failed job answers the poll with its own HTTP status, so `api()` throws with the job's message.
+  const t = setInterval(async () => {
+    try { const s = await api("/api/ingest/status"); renderIngest(s); if (!s.running) { clearInterval(t); done && done(s); } }
+    catch (e) { clearInterval(t); $("i-run").disabled = false; $("i-msg").textContent = e.message; $("i-msg").className = "msg bad"; fail && fail(e.message); }
+  }, 1500);
 }
 $("i-run").onclick = async () => {
-  $("i-msg").textContent = ""; $("i-report").style.display = "none";
+  $("i-msg").textContent = ""; $("i-warn").innerHTML = ""; $("i-report").style.display = "none";
   try { const r = await api("/api/ingest", {method: "POST"}); renderIngest(r.status); pollIngest(() => { loadSearchFilters(); $("i-msg").textContent = "done"; $("i-msg").className = "msg ok"; }); }
   catch (e) { $("i-msg").textContent = e.message; $("i-msg").className = "msg bad"; }
 };

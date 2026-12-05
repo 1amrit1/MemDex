@@ -1,4 +1,5 @@
-"""Read a file into text MemDex can chunk: plain text as-is, a PDF through PyMuPDF.
+"""Read a file into text MemDex can chunk: plain text as-is, a PDF through PyMuPDF, a workbook through
+`memdex/extract_xlsx.py` (which shares this module's types and error classes).
 
 This is the only module that imports PyMuPDF, and it does so lazily, so every other module (and every
 test that never opens a PDF) imports fine on a machine where PyMuPDF is missing. `pdf_available()` is the
@@ -40,12 +41,26 @@ PDF_SUPPORT_MESSAGE = (
 )
 
 
-def pdf_internal_message(name: str, exc: BaseException) -> str:
-    """The D16 `pdf_internal` text, shared by upload, ingest-style readers and `show`/`outline`."""
+def internal_message(name: str, exc: BaseException) -> str:
+    """The D16 `<kind>_internal` text, shared by upload, ingest and `show`/`outline`, for every extractor."""
     return (
         f"MemDex could not read {name} because of an internal error ({type(exc).__name__}: {exc}). "
         "This is a MemDex fault, not a problem with your file."
     )
+
+
+pdf_internal_message = internal_message  # the name the PDF code and its tests already use
+
+
+def kind_of(path: "str | Path") -> str:
+    """Which reader a file needs, by lower-cased suffix: "pdf" | "xlsx" | "text". The one dispatch every
+    caller shares, so ingest, upload and `show` cannot disagree about what counts as a binary type."""
+    suffix = Path(path).suffix.lower()
+    if suffix == ".pdf":
+        return "pdf"
+    if suffix == ".xlsx":
+        return "xlsx"
+    return "text"
 
 
 class ExtractError(Exception):
@@ -56,8 +71,18 @@ class ExtractError(Exception):
         self.code, self.status, self.message = code, status, message
 
 
-class PdfSupportMissing(RuntimeError):
-    """PyMuPDF is not importable. Server side (503): the user's file is fine."""
+class ExtractorMissing(RuntimeError):
+    """A reader's third-party package is not importable. Server side (503): the user's file is fine.
+    One base for every extractor, so each catch site (ingest, upload, `show`, the CLI) names this one class
+    and a new file type adds no new `except`."""
+
+    code = "extractor_missing"
+
+
+class PdfSupportMissing(ExtractorMissing):
+    """PyMuPDF is not importable."""
+
+    code = "pdf_support_missing"
 
     def __init__(self, message: str = PDF_SUPPORT_MESSAGE) -> None:
         super().__init__(message)
@@ -72,28 +97,44 @@ class Page:
 
 
 @dataclass(frozen=True)
+class Sheet:
+    number: int  # 1-based tab order, hidden and chart sheets counted
+    name: str
+    kind: str  # "text" | "empty" | "hidden" | "chart"
+    start_line: int  # the `[sheet N of M: name]` line; 0 for a sheet that was not written
+    end_line: int  # last row line of the sheet; 0 for a sheet that was not written
+
+
+@dataclass(frozen=True)
 class Document:
     text: str
     pages: tuple[Page, ...] = ()  # empty for plain text
     page_count: int = 0  # pages in the PDF, 0 for plain text
     repaired: bool = False
     warnings: tuple[dict, ...] = field(default_factory=tuple)  # [{code, status, message}], file still indexed
+    sheets: tuple[Sheet, ...] = ()  # empty unless a workbook
+    sheet_count: int = 0  # sheets in the workbook, 0 for anything else
 
     @property
     def is_pdf(self) -> bool:
         return self.page_count > 0
 
     @property
+    def is_xlsx(self) -> bool:
+        return self.sheet_count > 0
+
+    @property
     def content_hash(self) -> str:
         return hashlib.sha256(self.text.encode("utf-8")).hexdigest()
 
 
-def extractor_version() -> str:
-    """Stored on each PDF chunk, so a PyMuPDF upgrade re-embeds only the PDFs (not the whole index)."""
+def extractor_version(kind: str = "pdf") -> str:
+    """Stored on each PDF / workbook chunk, so an upgrade of the reader re-embeds only those files."""
+    package, label = ("openpyxl", "openpyxl") if kind == "xlsx" else ("pymupdf", "pymupdf")
     try:
-        return "pymupdf " + importlib.metadata.version("pymupdf")
+        return f"{label} " + importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
-        return "pymupdf ?"
+        return f"{label} ?"
 
 
 def pdf_available() -> bool:
@@ -102,6 +143,19 @@ def pdf_available() -> bool:
     except ImportError:
         return False
     return True
+
+
+def missing_support(names: "list[str]") -> "ExtractorMissing | None":
+    """The first reader these file names need that is not installed, or None. The upload preflight uses it to
+    refuse a request BEFORE anything is written (a package missing is server side, so the whole request is 503)."""
+    from memdex import extract_xlsx  # lazy: extract_xlsx imports this module
+
+    kinds = {kind_of(n) for n in names}
+    if "pdf" in kinds and not pdf_available():
+        return PdfSupportMissing()
+    if "xlsx" in kinds and not extract_xlsx.xlsx_available():
+        return extract_xlsx.XlsxSupportMissing()
+    return None
 
 
 def page_ranges(nums: list[int]) -> str:
@@ -309,8 +363,13 @@ def _garbled(name: str) -> ExtractError:
 
 
 def read_document(path: Path) -> Document:
-    """Plain text (md, txt) or a PDF, by extension. Raises OSError, ExtractError or PdfSupportMissing."""
+    """Plain text (md, txt), a PDF or an .xlsx workbook, by extension. Raises OSError, ExtractError or ExtractorMissing."""
     path = Path(path)
-    if path.suffix.lower() == ".pdf":
+    kind = kind_of(path)
+    if kind == "pdf":
         return extract_pdf(path, path.name)
+    if kind == "xlsx":
+        from memdex.extract_xlsx import extract_xlsx  # lazy: the module imports this one
+
+        return extract_xlsx(path, path.name)
     return Document(text=path.read_text(encoding="utf-8-sig", errors="replace"))

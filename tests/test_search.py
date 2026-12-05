@@ -130,3 +130,89 @@ def test_rules_text_hook_format_is_pinned():
     a = Hit(0.4321, "CLAUDE.md", "x/CLAUDE.md", "CLAUDE.md > PART 1 > 1.3", 10, 20, "rules", "P1", "CLAUDE.md > PART 1 > 1.3\n\nbody one", "", False, "a")
     b = Hit(0.31, "n.md", "x/n.md", "n.md > H", 1, 2, "rules", "", "body two", "", False, "b")
     assert as_rules_text([a, b], "q") == "Rules from MemDex that may apply to this prompt (top 2):\n\n--- score 0.43 ---\nCLAUDE.md > PART 1 > 1.3\n\nbody one\n\n--- n.md > H (score 0.31) ---\nbody two"
+
+
+def test_xlsx_hits_carry_sheet_and_rows_and_print_them():
+    h = Hit(0.5, "book.xlsx", "x/book.xlsx", "book.xlsx > sheet 2 of 3: Budget", 4, 9, "docs", "P1",
+            "book.xlsx > sheet 2 of 3: Budget\n\nrow 12 | a: 1", "", False, "0:book.xlsx#0", sheet=2, row_start=12, row_end=30)
+    assert "sheet 2, rows 12-30" in as_context([h], "q") and "lines 4-9" not in as_context([h], "q")
+    assert "book.xlsx:s2:12-30" in as_table([h])
+    assert h.as_dict()["sheet"] == 2
+
+
+def test_search_reads_sheet_and_rows_from_the_metadata(tmp_path, fake_embedder):
+    coll = store.reset_collection(store.open_client(tmp_path / ".index"))
+    text = "book.xlsx > sheet 2 of 3: Budget\n\nrow 12 | Item: Rent"
+    coll.add(ids=["a"], documents=[text], embeddings=fake_embedder.embed([text]),
+             metadatas=[{"collection": "docs", "project": "P", "superseded": False, "rel_path": "book.xlsx",
+                         "heading_path": "book.xlsx > sheet 2 of 3: Budget", "start_line": 2, "end_line": 3,
+                         "path": "x", "sheet": 2, "row_start": 12, "row_end": 30}])
+    [hit] = search(fake_embedder, coll, "rent", k=1)
+    assert (hit.sheet, hit.row_start, hit.row_end) == (2, 12, 30)
+
+
+# ---- P1-04: the search must match brute force at a corpus size where HNSW can be wrong -----------------------
+import numpy as np  # noqa: E402  (kept beside the tests that use it)
+
+_DIMS = 384
+_N_VECTORS = 2000
+_N_QUERIES = 100
+
+
+class _VecEmbedder:
+    """Returns the vector registered for q<i>; the real model is never loaded."""
+
+    def __init__(self, queries):
+        self._q = {f"q{i}": [float(x) for x in v] for i, v in enumerate(queries)}
+
+    def embed(self, texts):
+        return [self._q[t] for t in texts]
+
+
+def _random_corpus(root, seed=0):
+    rng = np.random.default_rng(seed)
+    V = rng.standard_normal((_N_VECTORS, _DIMS))
+    V /= np.linalg.norm(V, axis=1, keepdims=True)
+    Q = rng.standard_normal((_N_QUERIES, _DIMS))
+    Q /= np.linalg.norm(Q, axis=1, keepdims=True)
+    coll = store.reset_collection(store.open_client(root))
+    for lo in range(0, _N_VECTORS, 64):  # 64-record adds, as ingest does
+        ids = [f"c{i}" for i in range(lo, min(lo + 64, _N_VECTORS))]
+        coll.add(ids=ids, documents=ids, embeddings=[[float(x) for x in V[int(i[1:])]] for i in ids],
+                 metadatas=[{"collection": "references", "superseded": False, "rel_path": i, "heading_path": i, "path": i} for i in ids])
+    return coll, V, Q
+
+
+def _mismatches(coll, V, Q):
+    emb = _VecEmbedder(Q)
+    bad = 0
+    for i in range(len(Q)):
+        want = [f"c{x}" for x in np.argsort(-(V @ Q[i]), kind="stable")[:5]]
+        if [h.id for h in search(emb, coll, f"q{i}", k=5)] != want:
+            bad += 1
+    return bad
+
+
+def test_search_matches_brute_force_at_corpus_scale(tmp_path):
+    """Why 187 tests missed F7: the fake embedder is 16-d and every fixture is smaller than ef, so HNSW visits every node and is exact by construction (P1-04)."""
+    coll, V, Q = _random_corpus(tmp_path / ".index")
+    bad = _mismatches(coll, V, Q)
+    assert bad == 0, f"{bad} of {_N_QUERIES} queries differ from brute force at ef_search {coll.configuration['hnsw']['ef_search']}"
+    assert coll.configuration["hnsw"]["ef_search"] == store.SEARCH_CONFIG["ef_search"] == 1000
+
+
+def test_ef_search_reaches_an_existing_index_in_behaviour(tmp_path, monkeypatch):
+    """A same-process re-query after `modify` still searches at the old width (LIVE READ P1-04 plan I9), so the check is behavioural, after a release and reopen.
+
+    That reopen is what `memdex mcp` does on every tool call (mcpserver.py), so this also pins that MCP picks up a new width without a restart.
+    """
+    monkeypatch.setattr(store, "SEARCH_CONFIG", {})
+    root = tmp_path / ".index"
+    coll, V, Q = _random_corpus(root)
+    assert _mismatches(coll, V, Q) > 0  # the fixture can see a narrow search
+    monkeypatch.setattr(store, "SEARCH_CONFIG", {"ef_search": 1000})
+    store.ensure_search_config(coll)
+    del coll
+    store.release_clients()
+    coll = store.get_collection(store.open_client(root))
+    assert _mismatches(coll, V, Q) == 0

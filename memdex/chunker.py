@@ -29,6 +29,9 @@ class Chunk:
     start_line: int  # 1-based, inclusive
     end_line: int
     page: int = 0  # PDF page the chunk came from; 0 for Markdown and text, which have no pages
+    sheet: int = 0  # workbook sheet (tab order) the chunk came from; 0 for everything but .xlsx
+    row_start: int = 0  # first and last spreadsheet row the chunk holds; 0 for everything but .xlsx
+    row_end: int = 0
 
 
 @dataclass
@@ -242,6 +245,95 @@ def chunk_pages(doc, title: str, max_chars: int = 1000) -> list[Chunk]:
             blocks.append(_Block(cur, first, page.end_line))
         if blocks:
             chunks.extend(_pack(f"{title} > {page_label(page.number, doc.page_count)}", blocks, max_chars, page.number))
+    return chunks
+
+
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85  "  # every character str.splitlines splits on
+ROW = re.compile(r"^row (\d+)")
+
+
+def one_line(value: str) -> str:
+    """`value` with every character `str.splitlines` splits on turned into a space and NUL dropped, then
+    stripped. The chunker and `show` both count lines with splitlines, so one stray form feed in a cell would
+    otherwise shift every line number after it (the same guarantee the PDF extractor gives)."""
+    return "".join(" " if c in _LINE_BREAKS else c for c in value if c != "\x00").strip()
+
+
+def sheet_label(number: int, total: int, name: str) -> str:
+    """'sheet 2 of 3: Budget'. The ' of M' keeps the eval's substring match from reading 'sheet 1' into
+    'sheet 12'. A '>' in the tab name becomes '›', so ' > ' can never split `Section.title` mid-label."""
+    return f"sheet {number} of {total}: {one_line(name).replace('>', '›')}"
+
+
+def _split_row(line: str, budget: int) -> list[str]:
+    """One row line cut at ' | ' boundaries into pieces of at most `budget`, every continuation re-opened
+    with `row R (cont.) | ` so a piece never loses which row it belongs to. A single value longer than the
+    room left is the only thing cut inside itself."""
+    if len(line) <= budget:
+        return [line]
+    m = ROW.match(line)
+    r = m.group(1) if m else "0"
+    parts = line.split(" | ")
+    head, rest = parts[0], parts[1:]
+    cont = f"row {r} (cont.)"
+    pieces: list[str] = []
+    cur = head
+    for part in rest:
+        while len(cur) + 3 + len(part) > budget:
+            if cur in (head, cont):  # nothing but the prefix on the line yet: cut the value itself
+                room = budget - len(cur) - 3
+                pieces.append(f"{cur} | {part[:room]}")
+                part, cur = part[room:], cont
+            else:
+                pieces.append(cur)
+                cur = cont
+        if part:
+            cur = f"{cur} | {part}"
+    if cur != cont:
+        pieces.append(cur)
+    return pieces
+
+
+def chunk_sheets(doc, title: str, max_chars: int = 1000) -> list[Chunk]:
+    """Chunks for an extracted workbook (`memdex.extract.Document`), never crossing a sheet.
+
+    Like a PDF, a workbook is never parsed as Markdown: a cell that starts with `# ` is a value. Rows are
+    joined by a single newline (a table, not paragraphs), and a row wider than the budget is cut at its
+    ` | ` boundaries with `row R (cont.)` on every continuation.
+    """
+    lines = doc.text.splitlines()
+    chunks: list[Chunk] = []
+    for sheet in doc.sheets:
+        if sheet.kind != "text":
+            continue
+        hp = f"{title} > {sheet_label(sheet.number, doc.sheet_count, sheet.name)}"
+        budget = max(200, max_chars - len(hp) - 2)  # the `_pack` formula
+        pieces: list[tuple[str, int, int]] = []  # (text, source line, spreadsheet row)
+        for lineno in range(sheet.start_line + 1, sheet.end_line + 1):
+            line = lines[lineno - 1]
+            m = ROW.match(line)
+            for piece in _split_row(line, budget):
+                pieces.append((piece, lineno, int(m.group(1)) if m else 0))
+        group: list[tuple[str, int, int]] = []
+        size = 0
+
+        def emit() -> None:
+            body = "\n".join(p[0] for p in group)
+            chunks.append(Chunk(
+                text=f"{hp}\n\n{body}", heading_path=hp, start_line=group[0][1], end_line=group[-1][1],
+                sheet=sheet.number, row_start=group[0][2], row_end=group[-1][2],
+            ))
+
+        for piece in pieces:
+            added = len(piece[0]) + (1 if group else 0)
+            if group and size + added > budget:
+                emit()
+                group, size = [], 0
+                added = len(piece[0])
+            group.append(piece)
+            size += added
+        if group:
+            emit()
     return chunks
 
 

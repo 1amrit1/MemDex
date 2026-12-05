@@ -14,7 +14,7 @@ Milestone 2 — `search`, `rules`, `eval`, `log`, the local web **UI** with uplo
 
 | Phase | Scope |
 |---|---|
-| 1 | Docs: Markdown → txt → PDF → Excel; search + rules retrieval; Claude Code integration; MCP server |
+| 1 | Docs: Markdown → txt → PDF → Excel (.xlsx); search + rules retrieval; Claude Code integration; MCP server |
 | 2 | Code as a second source type (AST-aware chunking) |
 | 3 | Local LLM over the index; later, fine-tuning |
 
@@ -50,17 +50,17 @@ memdex log -n 20                                    # who queried what, and what
 | Tab | What it does |
 |---|---|
 | **Search** (default) | Query box with collection / project / top-k filters and a *Copy as context* button that yields a Markdown block to paste into Claude (each hit's path appears once, in its heading) |
-| **Upload** | Create a **project**, create nested **folders**, upload `.md` / `.txt` / `.pdf` files, optionally re-index straight away |
+| **Upload** | Create a **project**, create nested **folders**, upload `.md` / `.txt` / `.pdf` / `.xlsx` files, optionally re-index straight away |
 | **Health / connection** | Index path, whether it opens, file/chunk counts per collection and project, chunk size, size on disk, orphan HNSW folders, last ingest, plus **copy-paste snippets to connect Claude Code** |
 | **Query log** | The last N queries (default 5) with the caller — `cli`, `hook`, `mcp`, `ui`, `eval` — latency and top hits. This is where you watch Claude Code pull from the index |
-| **Eval** | recall@k and MRR per question, with the top 3 results for every miss |
+| **Eval** | exact recall@k and MRR (the judged score) beside the search's own, the questions where they differ, and the top 3 results per question |
 | **Ingest** | Update the index and read the report |
 
 The server is Python's standard-library `ThreadingHTTPServer` — no framework, no extra dependency, nothing to install or keep running. One user, one machine, loopback only; a framework would buy nothing until MemDex serves remotely.
 
 ## Connecting Claude Code
 
-Two ways today (the Health tab prints both, filled in with your own paths):
+Three ways (the Health tab prints them, filled in with your own paths):
 
 1. **A line in your `CLAUDE.md`** — Claude Code runs the CLI through its shell when a task needs the rules:
    `memdex rules "<the task>"` / `memdex search "<question>" --json`
@@ -68,7 +68,40 @@ Two ways today (the Health tab prints both, filled in with your own paths):
 
 The Health tab's **Add the hook** button writes the hook for you into `<project>\.claude\settings.local.json` (or, if you tick it, the shared `settings.json`): it keeps every other setting, adds nothing if the hook is already there, refuses a file it cannot parse, and copies the old file to `data\settings_backups\` first.
 
-An MCP server (`memdex mcp`), which also works with Claude Desktop, is Milestone 6.
+### MCP server (`memdex mcp`)
+
+A third way: Claude Code or Claude Desktop calls MemDex as tools instead of running a shell command. `memdex mcp` speaks MCP over stdio and serves five read-only tools, each doing what the CLI command of the same name does:
+
+| Tool | Does |
+|---|---|
+| `search` | k nearest passages, with file, heading path, line range or page, score; filters `collection`, `project`, `include_superseded` |
+| `rules` | `search` over the rules collection, weaker matches (below `min_score`, default 0.25) dropped |
+| `list_files` | every indexed file, optionally narrowed by a substring |
+| `outline` | the sections of one file |
+| `show` | one section, line range or chunk, read from the file on disk (`max_chars` default 4,000, at most 39,000; a cut answer says how to continue) |
+
+It is offline (the network guard is on) and read-only against the index: it never creates or writes one. Over stdio it opens no port. Each call is logged, so `memdex log --caller mcp` shows what Claude pulled. Reload is automatic: an `ingest` run elsewhere is seen by the next call.
+
+Claude Code (run in the folder you work in; the Health tab prints this with your own paths):
+
+```
+claude mcp add --transport stdio --scope local memdex -- C:/Projects/MemDex/venv/Scripts/memdex.exe mcp --config C:/Projects/MemDex/memdex.yaml
+```
+
+Claude Desktop (Settings > Developer > Edit Config, merge into `mcpServers`, then quit and restart Desktop):
+
+```json
+{
+  "mcpServers": {
+    "memdex": {
+      "command": "C:\\Projects\\MemDex\\venv\\Scripts\\memdex.exe",
+      "args": ["mcp", "--config", "C:\\Projects\\MemDex\\memdex.yaml"]
+    }
+  }
+}
+```
+
+MemDex writes neither file. Always pass `--config`: without it every tool call answers `config_missing`. Protocol note: it implements the `initialize` handshake of MCP revisions 2025-11-25 and earlier, with no SDK and nothing extra to install; a client that probes with `server/discover` first falls back to `initialize`.
 
 ## Configuration
 
@@ -109,6 +142,24 @@ During `memdex ingest` each skipped file prints `warning: ...` on stderr and the
 
 `pdf` is not switched on in any config by default: enable it, then run `memdex eval` to check retrieval before relying on it.
 
+## Excel workbooks
+
+Add `xlsx` to a source's `types` (projects created in the UI accept `.xlsx` already). MemDex reads the **saved cell values** with openpyxl; `.xls`, `.xlsm` and `.xlsb` are refused with a "Save As .xlsx" message.
+
+| Workbook | What happens |
+|---|---|
+| Normal workbook | Indexed, one section per sheet (`book.xlsx > sheet 2 of 3: Budget`); a hit shows `sheet 2, rows 12-30` (CLI `book.xlsx:s2:12-30`); `memdex show book.xlsx -H "sheet 2 of 3"` reads the sheet back |
+| Each row | Written as `row 12 \| Item: Rent \| Jan: 1200`: the header row (first row in the top 10 with 2+ text cells) paired with every value, so a chunk far below the header still says what its numbers mean |
+| Hidden and very-hidden sheets | Skipped, with a warning naming them (so MemDex does not surface what the author hid); chart sheets and empty sheets are skipped silently |
+| Formulas | The **saved result** is indexed, never the formula. Formula cells with no saved result (a file written by a program, never saved in Excel) are counted in a warning; a workbook with only those is refused (422) |
+| Password-protected, damaged, not really `.xlsx`, or no cell text | Refused (upload: HTTP 422; folder ingest: skipped with a warning) |
+| Over 20 MB, over 200 MB unpacked, or over 100,000 rows or 1,000,000 characters of written row text (about 1,500 search results, measured on a narrow and a wide workbook: 1,566 and 1,535 chunks) | Refused (upload: HTTP 413) |
+| Sheet or structure protection (no password to open) | Indexed normally |
+
+**Known limit: short table rows can rank low.** A short row (a contact line, say) can rank far down among a large prose corpus, because the embedding model handles tabular text poorly. Measured on this corpus (about 5,700 chunks): a plumber's contact row ranked 41st even as a one-row chunk, and smaller chunk budgets (700 down to 200 characters) did not bring it into the top 5, so MemDex keeps the row format and the chunk size as they are (ASOH, G-020). The paired row format ranked better than plain rows (88 against 329). Trying a different embedding model is the deferred M2b question. A dense numeric chunk can also exceed the model's 256-token window: on a 99,000-row numeric workbook, 4,926 of 4,926 chunks were truncated (run r1, R4), so the tail of such a chunk is not searchable.
+
+Not read: images, shapes, charts, comments, data-validation lists, defined names, and hidden rows or columns (those ARE indexed). A merged cell is read once, at its top-left cell. Number formats are not applied (a cell showing `25%` is indexed as `0.25`). A workbook's cells are never read as a document date or a `SUPERSEDED` marker. If openpyxl is missing, ingest fails before the old index is touched (`pip install -r requirements.txt`).
+
 ## Measuring retrieval
 
 Retrieval quality is the thing worth measuring, so it ships with an eval set rather than a claim:
@@ -116,16 +167,21 @@ Retrieval quality is the thing worth measuring, so it ships with an eval set rat
 ```powershell
 Copy-Item eval.example.yaml data\eval\questions.yaml   # then write questions about YOUR docs
 memdex eval
+memdex eval --baseline data\eval\baseline.json   # BELOW / HELD / ABOVE against a saved result
 ```
 
-Each question names the file (and optionally a heading) where a good answer lives; the report gives recall@k, MRR and the top 3 hits for every miss. Changing the chunk size or the embedding model is then a measurement, not a guess.
+Each question names the file (and optionally a heading) where a good answer lives. `memdex eval` scores every question twice: by **exact** search (brute force over the stored vectors) and by the approximate HNSW search that `search`, `rules` and the hook actually use. The **exact** recall@k and MRR are the judged numbers, and a change must not make the exact recall fall below the baseline. Every question where the two searches disagree is listed as `DIFF`; with `ef_search 1000` there should be none. Exact eval adds well under a second on a few thousand chunks. Changing the chunk size or the embedding model is then a measurement, not a guess.
+
+`--baseline FILE` compares the exact recall with a saved result and prints `BELOW`, `HELD`, `ABOVE` or `NOT COMPARABLE` (a different question set or `k`), with every question whose rank changed. A result saved before exact scoring existed is marked as such: its score was the search's own.
+
+MemDex widens Chroma's search to `ef_search 1000` (Chroma's default, 100, missed true top-5 hits). An existing index picks it up at its next `memdex ingest`, with no re-embed. A `memdex ui` left running across that ingest keeps the old width until it is restarted; `memdex mcp` re-opens the index on every call and needs no restart.
 
 ## Tests
 
 ```powershell
-pytest     # 268 tests, no network, no model download (a fake embedder stands in; PDFs are built in the tests)
+pytest     # 409 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs and workbooks are built in the tests)
 ```
 
 ## Licence
 
-MemDex is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (`AGPL-3.0-or-later`). The full text is in [`LICENSE`](LICENSE). PDF support uses PyMuPDF (`pymupdf==1.28.2`), which is itself AGPL-3.0 (or a commercial Artifex licence), and that is why MemDex takes this licence.
+MemDex is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (`AGPL-3.0-or-later`). The full text is in [`LICENSE`](LICENSE). PDF support uses PyMuPDF (`pymupdf==1.28.2`), which is itself AGPL-3.0 (or a commercial Artifex licence), and that is why MemDex takes this licence. Excel support uses openpyxl (`openpyxl==3.1.5`) and its one dependency et-xmlfile (`et-xmlfile==2.0.0`), both MIT, which is compatible.

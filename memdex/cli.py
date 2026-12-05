@@ -99,13 +99,13 @@ def ingest(
     block_network()
     from memdex import store
     from memdex.embedder import Embedder, ModelMissing
-    from memdex.extract import PdfSupportMissing
+    from memdex.extract import ExtractorMissing
     from memdex.ingest import NothingToIngest, run_ingest, save_report
 
     cfg = _config(config)
     try:
         report = run_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.index_dir), full=full)
-    except (ModelMissing, NothingToIngest, PdfSupportMissing) as exc:
+    except (ModelMissing, NothingToIngest, ExtractorMissing) as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1)
 
@@ -192,7 +192,7 @@ def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable
     """What the next ingest would change, orphan folders and ef_search. Read-only: writes nothing (offline)."""
     block_network()
     from memdex import store
-    from memdex.extract import PdfSupportMissing
+    from memdex.extract import ExtractorMissing
     from memdex.ingest import index_status
 
     cfg = _config(config)
@@ -202,7 +202,7 @@ def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable
         raise typer.Exit(1)
     try:
         st = index_status(cfg, coll)
-    except PdfSupportMissing as exc:
+    except ExtractorMissing as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(1)
     if json_out:
@@ -433,11 +433,13 @@ def show(
 @app.command()
 def eval(
     file: Optional[Path] = typer.Option(None, "--file", "-f", help="Questions YAML (default: <data_dir>/eval/questions.yaml)"),
+    baseline: Optional[Path] = typer.Option(None, "--baseline", "-b", help="A saved result to judge against: the exact recall@k must not fall below it (G-003)"),
     config: Optional[str] = ConfigOpt,
 ) -> None:
-    """Run the retrieval eval set and report recall@k and MRR (offline)."""
+    """Run the retrieval eval set: exact recall@k and MRR (the judged score) beside the search's own (offline)."""
     block_network()
-    from memdex.eval import EvalError, load_questions, run_eval, save_result
+    from memdex.eval import EvalError, compare_to_baseline, load_questions, run_paired_eval, save_result
+    from memdex.querylog import log_query
 
     cfg = _config(config)
     path = file or (cfg.eval_dir / "questions.yaml")
@@ -446,18 +448,55 @@ def eval(
     except EvalError as exc:
         typer.secho(str(exc), fg="red", err=True)
         raise typer.Exit(2)
+    base = None
+    if baseline is not None:  # read before the run, so a typo costs nothing
+        try:
+            base = json.loads(Path(baseline).read_text(encoding="utf-8"))
+            if not isinstance(base, dict):
+                raise ValueError("not a saved eval result")
+        except (OSError, ValueError) as exc:
+            typer.secho(f"cannot read baseline {baseline}: {exc}", fg="red", err=True)
+            raise typer.Exit(2)
 
-    def fn(q: str, kk: int, collection: Optional[str], project: Optional[str]):
-        hits, _ = _search(cfg, "eval", q, kk, collection, project, False)
-        return hits
-
-    result = run_eval(questions, fn, k, source=str(path))
+    emb, coll = _open(cfg)
+    result = run_paired_eval(
+        questions, k, emb, coll, source=str(path),
+        on_search=lambda q, hits, ms, kk, c, p: log_query(cfg, "eval", q, hits, ms, kk, collection=c, project=p, superseded=False),
+    )
+    info, ag, hn = result.search_info, result.agreement, result.hnsw
+    if info["ef_search"] != info["wanted_ef_search"]:
+        typer.secho(
+            f"warning: this index stores ef_search {info['ef_search']}; MemDex wants {info['wanted_ef_search']} - run: memdex ingest "
+            "(the search score below is from the narrower search)",
+            fg="yellow", err=True,
+        )
     for n, row in enumerate(result.rows, 1):
         mark = "HIT " if row["hit"] else "MISS"
         top = row["top"][0] if row["top"] else None
         top_s = f"{top['score']:.2f} {top['rel_path']} > {top['heading_path'].split(' > ')[-1]}" if top else "-"
         typer.echo(f"{mark} #{n:<3} rank {row['rank'] or '-':<3} {row['q'][:60]:<60} | top: {top_s}")
-    typer.echo(f"\nrecall@{k}: {result.recall:.0%} ({result.hits}/{result.n})   MRR: {result.mrr:.2f}")
+    for d in ag["detail"]:
+        missing = ", ".join(f"{m['id']} ({m['score']:.3f})" for m in d["missing"]) or "-"
+        typer.echo(
+            f"DIFF #{d['n']}  exact rank {d['rank_exact'] or '-'} · search rank {d['rank_hnsw'] or '-'} · "
+            f"search found {d['found']}/{d['of']} of the exact top {k} · missing {missing}"
+        )
+    differ = ", ".join(f"#{n}" for n in ag["questions_differ"]) or "none"
+    typer.echo(f"\nrecall@{k} exact (judged): {result.recall:.0%} ({result.hits}/{result.n})   MRR {result.mrr:.4f}")
+    typer.echo(f"recall@{k} search:{'':<7}{hn.recall:.0%} ({hn.hits}/{hn.n})   MRR {hn.mrr:.4f}   (HNSW, ef_search {info['ef_search']})")
+    typer.echo(f"agreement: {ag['slots_agree']}/{ag['slots']} top-{k} slots · questions that differ: {differ}")
+    typer.echo(f"exact:     {info['vectors']} vectors · load {info['exact_load_s']:.2f} s · search {info['exact_search_s']:.2f} s")
+    if base is not None:
+        cmp = compare_to_baseline(result.as_dict(), base, str(baseline))
+        result.baseline = cmp
+        tag = "(exact)" if cmp["exact"] else "(written before exact eval: its score is the search's; P1-04 exact-verified B0 and the three earlier results)"
+        if cmp["verdict"] == "NOT COMPARABLE":
+            why = f"k {cmp['k_differs'][0]} vs {cmp['k_differs'][1]}" if "k_differs" in cmp else f"{cmp['added']} question(s) added, {cmp['removed']} removed"
+            typer.echo(f"baseline:  {baseline} - NOT COMPARABLE ({why})")
+        else:
+            typer.echo(f"baseline:  {baseline} - {cmp['hits']}/{result.n}, MRR {cmp['mrr']:.4f} {tag}  ->  now {result.hits}/{result.n}, MRR {result.mrr:.4f}: {cmp['verdict']}")
+            changes = ", ".join(f"#{c['n']} rank {c['rank_before'] or '-'} -> {c['rank_now'] or '-'}" for c in cmp["changes"]) or "none"
+            typer.echo(f"           rank changes: {changes}")
     typer.echo(f"saved: {save_result(cfg, result)}")
 
 
@@ -500,3 +539,14 @@ def ui(
         raise typer.Exit(2)
     _config(config)  # fail early with a clear message; the server re-reads the config per request
     serve(lambda: load_config(config), host=host, port=port, open_browser=not no_browser)
+
+
+@app.command()
+def mcp(config: Optional[str] = ConfigOpt) -> None:
+    """MCP server on stdio for Claude Code / Claude Desktop: search, rules, list_files, outline, show (offline, read-only)."""
+    block_network()  # first, before anything else is imported (runbook 3.7 offline guarantee)
+    from memdex.mcpserver import run_stdio
+
+    # Deliberately no load_env(): the client chooses the working folder, and a ./.env there once beat --config
+    # (env.py, ASOH's live test). Config errors are reported per tool call, never by refusing to start.
+    raise typer.Exit(run_stdio(config))

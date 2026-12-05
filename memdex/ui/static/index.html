@@ -89,11 +89,11 @@ code{font-size:12.5px}
   <div class="card">
     <h2>3 · Files</h2>
     <div class="row">
-      <input type="file" id="u-files" multiple accept=".md,.txt,.pdf,.MD,.TXT,.PDF">
+      <input type="file" id="u-files" multiple accept=".md,.txt,.pdf,.xlsx,.MD,.TXT,.PDF,.XLSX">
       <label class="chk"><input type="checkbox" id="u-reindex" checked> re-index after upload</label>
       <button class="pri" id="u-go">Upload</button>
     </div>
-    <div class="small">Accepted: <b>.md</b> and <b>.txt</b> (max 10 MB each) and <b>.pdf</b> (max 50 MB and 500 pages; it needs a text layer, there is no OCR). Word and Excel support is planned. Re-index updates only the files that changed.</div>
+    <div class="small">Accepted: <b>.md</b> and <b>.txt</b> (max 10 MB each) and <b>.pdf</b> (max 50 MB and 500 pages; it needs a text layer, there is no OCR) and <b>.xlsx</b> (max 20 MB; saved formula results only, hidden sheets skipped). Word support is planned. Re-index updates only the files that changed.</div>
     <div id="u-msg" class="msg"></div>
     <div id="u-results"></div>
   </div>
@@ -125,7 +125,11 @@ code{font-size:12.5px}
       <button id="h-hook-write">Add the hook</button>
     </div>
     <div id="h-hook-msg" class="msg"></div>
-    <p><b>Option C — MCP server</b> for Claude Code and Claude Desktop: <span id="h-mcp" class="small"></span></p>
+    <p><b>Option C — MCP server</b> (<code>memdex mcp</code>: search, rules, list_files, outline, show; offline and read-only). Claude Code, run in the folder you work in:</p>
+    <div class="row"><button data-copy="h-mcp">Copy</button></div><pre id="h-mcp"></pre>
+    <p class="small">Claude Desktop:</p>
+    <p class="small" id="h-mcp-where"></p>
+    <div class="row"><button data-copy="h-mcp-json">Copy</button></div><pre id="h-mcp-json"></pre>
     <p class="small" id="h-settings-button"></p>
   </div>
 </section>
@@ -154,7 +158,7 @@ code{font-size:12.5px}
     </div>
     <div class="small" id="e-file"></div>
     <div id="e-msg" class="msg"></div>
-    <table><thead><tr><th>#</th><th>Question</th><th>Expected</th><th>Hit</th><th>Rank</th><th>Top 3</th></tr></thead><tbody id="e-rows"></tbody></table>
+    <table><thead><tr id="e-head"><th>#</th><th>Question</th><th>Expected</th><th>Hit</th><th>Rank</th><th>Top 3</th></tr></thead><tbody id="e-rows"></tbody></table>
   </div>
 </section>
 
@@ -221,7 +225,7 @@ async function doSearch() {
     $("s-results").innerHTML = r.hits.map((h, i) => `
       <div class="hit">
         <h3>${i+1}. ${esc(h.rel_path)} <span class="meta">— ${esc(h.heading_path)}</span></h3>
-        <div class="meta">score ${h.score.toFixed(3)} · ${h.page ? "page " + h.page : `lines ${h.start_line}–${h.end_line}`} · <span class="chip">${esc(h.collection)}</span>${h.project ? `<span class="chip">${esc(h.project)}</span>` : ""}${h.superseded ? ' <span class="chip bad">SUPERSEDED</span>' : ""}${h.doc_date ? ` · ${esc(h.doc_date)}` : ""}</div>
+        <div class="meta">score ${h.score.toFixed(3)} · ${h.sheet ? "sheet " + h.sheet + " · rows " + h.row_start + "–" + h.row_end : h.page ? "page " + h.page : `lines ${h.start_line}–${h.end_line}`} · <span class="chip">${esc(h.collection)}</span>${h.project ? `<span class="chip">${esc(h.project)}</span>` : ""}${h.superseded ? ' <span class="chip bad">SUPERSEDED</span>' : ""}${h.doc_date ? ` · ${esc(h.doc_date)}` : ""}</div>
         <pre>${esc(h.text)}</pre>
         <div class="meta">${esc(h.path)}</div>
       </div>`).join("") || "<div class='msg'>No chunks matched. Try fewer filters.</div>";
@@ -266,7 +270,7 @@ $("u-mkfolder").onclick = async () => {
 $("u-go").onclick = async () => {
   const project = $("u-project").value, files = $("u-files").files;
   if (!project) { $("u-msg").textContent = "pick or create a project first"; $("u-msg").className = "msg bad"; return; }
-  if (!files.length) { $("u-msg").textContent = "choose at least one .md, .txt or .pdf file"; $("u-msg").className = "msg bad"; return; }
+  if (!files.length) { $("u-msg").textContent = "choose at least one .md, .txt, .pdf or .xlsx file"; $("u-msg").className = "msg bad"; return; }
   const fd = new FormData(); fd.append("project", project); fd.append("folder", $("u-folder").value); fd.append("reindex", $("u-reindex").checked ? "true" : "false");
   [...files].forEach((f) => fd.append("files", f, f.name));
   $("u-msg").textContent = "uploading…"; $("u-msg").className = "msg"; $("u-go").disabled = true;
@@ -335,7 +339,7 @@ async function loadHealth() {
     const st = h.setup;
     $("h-setup-note").textContent = `Binary: ${st.memdex_exe} · config: ${st.config}`;
     $("h-claude-md").textContent = st.claude_md; $("h-hook-json").textContent = st.hook_json; $("h-hook-where").textContent = st.hook_where;
-    $("h-mcp").textContent = st.mcp; $("h-settings-button").textContent = st.settings_button;
+    $("h-mcp").textContent = st.mcp; $("h-mcp-json").textContent = st.mcp_desktop_json; $("h-mcp-where").textContent = st.mcp_where;$("h-settings-button").textContent = st.settings_button;
     renderHookTargets(st);
     document.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async () => { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); });
   } catch (e) { kv($("h-conn"), [["Error", esc(e.message), "bad"]]); }
@@ -410,9 +414,20 @@ $("l-go").onclick = loadLog; $("l-n").onchange = loadLog; $("l-caller").onchange
 
 /* ---------------- eval ---------------- */
 function renderEval(res) {
-  if (!res) { $("e-summary").textContent = "no eval run yet"; $("e-rows").innerHTML = ""; return; }
-  $("e-summary").innerHTML = `recall@${res.k} = <b>${(res.recall_at_k*100).toFixed(0)}%</b> (${res.hits}/${res.n}) · MRR ${res.mrr.toFixed(2)} · ran ${esc(res.ran_at)}`;
-  $("e-rows").innerHTML = res.rows.map((r, i) => `<tr><td>${i+1}</td><td>${esc(r.q)}${r.collection ? ` <span class="chip">${esc(r.collection)}</span>` : ""}${r.project ? ` <span class="chip">${esc(r.project)}</span>` : ""}</td><td class="small">${r.expect.map(esc).join("<br>")}</td><td>${r.hit ? '<span class="ok">HIT</span>' : '<span class="bad">miss</span>'}</td><td>${r.rank ?? "—"}</td><td class="small">${r.top.map((t) => `${t.score.toFixed(2)} ${esc(t.rel_path)} › ${esc(t.heading_path.split(" > ").pop())}`).join("<br>")}</td></tr>`).join("");
+  const head = "<th>#</th><th>Question</th><th>Expected</th><th>Hit</th><th>Rank</th><th>Top 3</th>";
+  if (!res) { $("e-summary").textContent = "no eval run yet"; $("e-rows").innerHTML = ""; $("e-head").innerHTML = head; return; }
+  const h = res.hnsw, ag = res.agreement;   // present from schema 2; an older saved result renders as it always did
+  const differ = h ? new Set(ag.questions_differ) : new Set();
+  const byN = h ? Object.fromEntries(ag.detail.map((d) => [d.n, d])) : {};
+  let sum = `${h ? "exact " : ""}recall@${res.k} = <b>${(res.recall_at_k*100).toFixed(0)}%</b> (${res.hits}/${res.n}) · MRR ${res.mrr.toFixed(4)}`;
+  if (h) {
+    sum += ` <span class="small">(judged score)</span> · search (HNSW, ef_search ${esc(h.ef_search ?? "?")}): ${h.hits}/${res.n} · MRR ${h.mrr.toFixed(4)} · agreement ${ag.slots_agree}/${ag.slots} slots`;
+    if (differ.size) sum += ` · <span class="bad">${differ.size} question${differ.size === 1 ? "" : "s"} differ</span>`;
+    if (h.wanted_ef_search != null && h.ef_search !== h.wanted_ef_search) sum += ` · <span class="bad">index stores ef_search ${esc(h.ef_search)}, MemDex wants ${esc(h.wanted_ef_search)} - run an ingest</span>`;
+  }
+  $("e-summary").innerHTML = sum + ` · ran ${esc(res.ran_at)}`;
+  $("e-head").innerHTML = head + (h ? "<th>Search rank</th>" : "");
+  $("e-rows").innerHTML = res.rows.map((r, i) => `<tr><td>${i+1}</td><td>${esc(r.q)}${r.collection ? ` <span class="chip">${esc(r.collection)}</span>` : ""}${r.project ? ` <span class="chip">${esc(r.project)}</span>` : ""}</td><td class="small">${r.expect.map(esc).join("<br>")}</td><td>${r.hit ? '<span class="ok">HIT</span>' : '<span class="bad">miss</span>'}</td><td>${r.rank ?? "—"}</td><td class="small">${r.top.map((t) => `${t.score.toFixed(2)} ${esc(t.rel_path)} › ${esc(t.heading_path.split(" > ").pop())}`).join("<br>")}</td>${h ? `<td>${differ.has(i+1) ? `<span class="bad">differs</span> ${byN[i+1].rank_hnsw ?? "—"} <span class="small">(found ${byN[i+1].found}/${byN[i+1].of})</span>` : ""}</td>` : ""}</tr>`).join("");
 }
 async function loadEval() {
   try { const r = await api("/api/eval"); $("e-file").innerHTML = `Questions file: <code>${esc(r.questions_file)}</code> ${r.questions_exists ? '<span class="ok">found</span>' : '<span class="bad">missing — copy eval.example.yaml there and edit</span>'}`; renderEval(r.result); }

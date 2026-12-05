@@ -251,3 +251,56 @@ def test_pdf_show_with_an_unexpected_reader_fault_is_a_region_error(tmp_path, fa
         "MemDex could not read guide.pdf because of an internal error (RuntimeError: mupdf blew up). "
         "This is a MemDex fault, not a problem with your file."
     )
+
+
+# ---- Excel workbooks (M7 Excel, P1-11) -----------------------------------------------------------------------------
+
+from xlsx_fixtures import ENCRYPTED_STUB, workbook  # noqa: E402
+
+
+def _xlsx_index(tmp_path, emb):
+    docs = tmp_path / "docs"
+    docs.mkdir(exist_ok=True)
+    book = docs / "book.xlsx"
+    book.write_bytes(workbook([("Budget", [["Item", "Amount"], ["Rent", 1200]]), ("Contacts", [["Name", "Phone"], ["Ana the plumber", "555-0199"]])]))
+    cfg_path = tmp_path / "memdex.yaml"
+    cfg_path.write_text(
+        "index_dir: .index\nmodel_dir: models\ndata_dir: data\nsources:\n  - path: docs\n    name: d\n    types: [xlsx]\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, emb, client)
+    return store.get_collection(client), book
+
+
+def test_xlsx_outline_lists_one_section_per_sheet(tmp_path, fake_embedder):
+    coll, _ = _xlsx_index(tmp_path, fake_embedder)
+    assert [s.title for s in outline(coll, "book.xlsx")] == ["sheet 1 of 2: Budget", "sheet 2 of 2: Contacts"]
+
+
+def test_xlsx_show_by_heading_returns_that_sheet_only(tmp_path, fake_embedder):
+    coll, _ = _xlsx_index(tmp_path, fake_embedder)
+    region = show(coll, "book.xlsx", heading="sheet 2 of 2")
+    assert "Name: Ana the plumber" in region.text and "Rent" not in region.text and region.stale is False
+
+
+def test_xlsx_show_is_stale_after_the_file_is_replaced(tmp_path, fake_embedder):
+    coll, book = _xlsx_index(tmp_path, fake_embedder)
+    book.write_bytes(workbook([("Budget", [["Item", "Amount"], ["Rent", 9999]]), ("Contacts", [["Name", "Phone"], ["Bo", "1"]])]))
+    assert show(coll, "book.xlsx", heading="sheet 1 of 2").stale is True
+
+
+def test_xlsx_now_encrypted_or_openpyxl_missing_is_a_region_error(tmp_path, fake_embedder, monkeypatch):
+    import sys
+
+    coll, book = _xlsx_index(tmp_path, fake_embedder)
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    with pytest.raises(RegionError) as err:
+        show(coll, "book.xlsx", heading="sheet 2 of 2")
+    assert "openpyxl package is missing" in str(err.value) and (err.value.status, err.value.code) == (503, "xlsx_support_missing")
+    monkeypatch.undo()
+    book.write_bytes(ENCRYPTED_STUB)
+    with pytest.raises(RegionError) as err:
+        show(coll, "book.xlsx", heading="sheet 2 of 2")
+    assert "book.xlsx is password-protected" in str(err.value)

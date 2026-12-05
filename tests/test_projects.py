@@ -17,11 +17,18 @@ def test_validate_filename_types():
     assert validate_filename("C:\\Users\\me\\Plan.MD") == "Plan.MD"
     assert validate_filename("notes (final).txt") == "notes (final).txt"
     assert validate_filename("report.PDF") == "report.PDF"
-    for bad in ("sheet.xlsx", "doc.docx"):
+    assert validate_filename("Budget.XLSX") == "Budget.XLSX"
+    for bad in ("doc.docx",):
         with pytest.raises(ProjectError) as err:
             validate_filename(bad)
         assert err.value.status == 415 and err.value.code == "unsupported_type"
-        assert f"{bad}: MemDex reads .md, .txt and .pdf files." in str(err.value) and "Word and Excel support is planned" in str(err.value)
+        assert f"{bad}: MemDex reads .md, .txt, .pdf and .xlsx files." in str(err.value) and "Word support is planned" in str(err.value)
+    for bad, what in (("old.xls", ".xls"), ("book.xlsm", "macro-enabled .xlsm"), ("book.xlsb", "binary .xlsb")):
+        with pytest.raises(ProjectError) as err:
+            validate_filename(bad)
+        assert err.value.status == 415 and err.value.code == "unsupported_type"
+        assert str(err.value) == (f"{bad}: MemDex reads Excel workbooks saved as .xlsx, not {what}. "
+                                  "Open it in Excel, use Save As > Excel Workbook (.xlsx), and add that.")
     for bad in (".env", "x.md.", "bad:name.md"):
         with pytest.raises(ProjectError) as err:
             validate_filename(bad)
@@ -56,4 +63,4 @@ def test_projects_folders_and_uploads(tmp_cfg):
     # the project is now a source, picked up on the next config load
     cfg2 = load()
     [src] = cfg2.project_sources()
-    assert src.name == "Travel" and src.kind == "project" and src.types == ("md", "txt", "pdf") and src.collection_for("any/file.md") == "docs"
+    assert src.name == "Travel" and src.kind == "project" and src.types == ("md", "txt", "pdf", "xlsx") and src.collection_for("any/file.md") == "docs"

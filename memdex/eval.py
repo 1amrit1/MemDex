@@ -1,7 +1,12 @@
 """Retrieval eval: a YAML list of questions with the file (and optionally heading) a good answer lives in.
 
 recall@k = share of questions whose expected chunk appears in the top k. MRR = mean of 1/rank of the
-first match. This is the number that decides chunk size and embedding model choices.
+first match.
+
+memdex eval scores every question twice: by exact (brute-force) search over the stored vectors, and by the
+HNSW search MemDex actually serves. The EXACT score is the judged number: a baseline "must not fall below"
+rule is applied to it (G-003, ASOH 2026-11-29). The questions where the two differ show whether the search is
+wide enough (P1-04).
 
 Question file (YAML):
     k: 5
@@ -17,6 +22,7 @@ Question file (YAML):
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,8 +30,10 @@ from typing import Callable
 
 import yaml
 
+from memdex import store
 from memdex.config import Config
-from memdex.search import Hit
+from memdex.exact import ExactIndex
+from memdex.search import Hit, build_where, search
 
 
 class EvalError(ValueError):
@@ -53,6 +61,11 @@ class EvalResult:
     rows: list[dict] = field(default_factory=list)
     ran_at: str = ""
     source: str = ""
+    # Set by run_paired_eval only: this result is then the EXACT score and `hnsw` is the search's own.
+    hnsw: "EvalResult | None" = None
+    agreement: dict | None = None
+    search_info: dict | None = None
+    baseline: dict | None = None
 
     @property
     def n(self) -> int:
@@ -71,7 +84,7 @@ class EvalResult:
         return round(sum(1.0 / r["rank"] for r in self.rows if r["rank"]) / self.n, 4) if self.n else 0.0
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "k": self.k,
             "n": self.n,
             "hits": self.hits,
@@ -81,6 +94,26 @@ class EvalResult:
             "source": self.source,
             "rows": self.rows,
         }
+        if self.hnsw is None:
+            return out
+        info = self.search_info or {}
+        out.update(
+            schema=2,
+            judged_on="exact",
+            hnsw={
+                "hits": self.hnsw.hits,
+                "recall_at_k": self.hnsw.recall,
+                "mrr": self.hnsw.mrr,
+                "ef_search": info.get("ef_search"),
+                "wanted_ef_search": info.get("wanted_ef_search"),
+                "rows": self.hnsw.rows,
+            },
+            agreement=self.agreement,
+            exact_cost={"vectors": info.get("vectors"), "load_s": info.get("exact_load_s"), "search_s": info.get("exact_search_s")},
+        )
+        if self.baseline is not None:
+            out["baseline"] = self.baseline
+        return out
 
 
 def load_questions(path: Path) -> tuple[int, list[Question]]:
@@ -142,9 +175,131 @@ def run_eval(questions: list[Question], search_fn: SearchFn, k: int, source: str
                 "rank": rank,
                 "top": [{"rel_path": h.rel_path, "heading_path": h.heading_path, "score": h.score} for h in hits[:3]],
                 "note": q.note,
+                "ids": [h.id for h in hits],
+                "scores": [h.score for h in hits],
             }
         )
     return result
+
+
+def agreement(exact: EvalResult, approx: EvalResult) -> dict:
+    """Where the HNSW search and the exact search disagree, question by question.
+
+    A question is flagged when the expected hit's rank differs or the top-k id SET differs. A difference in
+    order alone is only counted (`order_only`): float32 against float64 near-ties would otherwise flag noise.
+    """
+    slots = agree = order_only = 0
+    differ: list[int] = []
+    detail: list[dict] = []
+    for n, (er, ar) in enumerate(zip(exact.rows, approx.rows), 1):
+        e, a = er["ids"], ar["ids"]
+        found = len(set(e) & set(a))
+        slots += len(e)
+        agree += found
+        if er["rank"] != ar["rank"] or set(e) != set(a):
+            differ.append(n)
+            ar_score = dict(zip(a, ar["scores"]))
+            er_score = dict(zip(e, er["scores"]))
+            detail.append(
+                {
+                    "n": n,
+                    "q": er["q"],
+                    "rank_exact": er["rank"],
+                    "rank_hnsw": ar["rank"],
+                    "found": found,
+                    "of": len(e),
+                    "missing": [{"id": i, "score": er_score[i]} for i in e if i not in set(a)],
+                    "extra": [{"id": i, "score": ar_score[i]} for i in a if i not in set(e)],
+                }
+            )
+        elif e != a:
+            order_only += 1
+    return {"slots_agree": agree, "slots": slots, "questions_differ": differ, "order_only": order_only, "detail": detail}
+
+
+class _MemoEmbedder:
+    """Embeds each distinct text once, so both passes use one query vector and a disagreement can only come
+    from the search, never from the query (P1-04 D5)."""
+
+    def __init__(self, embedder) -> None:
+        self._embedder = embedder
+        self._cache: dict[str, list[float]] = {}
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        for t in texts:
+            if t not in self._cache:
+                self._cache[t] = self._embedder.embed([t])[0]
+        return [self._cache[t] for t in texts]
+
+
+def run_paired_eval(questions: list[Question], k: int, embedder, coll, source: str = "", on_search=None) -> EvalResult:
+    """Score every question by exact search and by the served HNSW search. The returned result IS the exact
+    one (the judged score); `.hnsw` holds the search's own and `.agreement` the difference.
+
+    `on_search(q, hits, ms, k, collection, project)` is called once per question for the HNSW pass only, so a
+    caller can write its query log; the exact pass is never logged.
+    """
+    memo = _MemoEmbedder(embedder)
+    ex = ExactIndex.load(coll)
+
+    def hnsw_fn(q, kk, c, p):
+        t0 = time.perf_counter()
+        hits = search(memo, coll, q, k=kk, collection=c, project=p, include_superseded=False)
+        ms = (time.perf_counter() - t0) * 1000
+        if on_search is not None:
+            on_search(q, hits, ms, kk, c, p)
+        return hits
+
+    def exact_fn(q, kk, c, p):
+        q = q.strip()  # as search() does, so the memo never embeds two strings for one question
+        if not q:
+            return []
+        return ex.search(memo.embed([q])[0], kk, build_where(c, p, False))
+
+    approx = run_eval(questions, hnsw_fn, k, source=source)  # first, so the logged latency includes the embedding as before
+    result = run_eval(questions, exact_fn, k, source=source)
+    result.hnsw = approx
+    result.agreement = agreement(result, approx)
+    result.search_info = {
+        "ef_search": ((coll.configuration or {}).get("hnsw") or {}).get("ef_search"),
+        "wanted_ef_search": store.SEARCH_CONFIG.get("ef_search"),
+        "vectors": len(ex),
+        "exact_load_s": round(ex.load_seconds, 3),
+        "exact_search_s": round(ex.search_seconds, 3),
+    }
+    return result
+
+
+def compare_to_baseline(result: dict, baseline: dict, baseline_path: str) -> dict:
+    """BELOW / HELD / ABOVE on recall (hits), with every rank change; NOT COMPARABLE when the question set or k differs.
+
+    Works on dicts so it reads saved files. A baseline counts as exact when it says so (`judged_on`) or came
+    from the exact-raw scripts (`source`); an older file's score is the search's own, and the caller says so.
+    """
+    exact_base = baseline.get("judged_on") == "exact" or baseline.get("source") == "exact-raw"
+    out = {
+        "file": baseline_path,
+        "hits": baseline.get("hits"),
+        "mrr": baseline.get("mrr"),
+        "exact": exact_base,
+        "hits_now": result.get("hits"),
+        "mrr_now": result.get("mrr"),
+        "changes": [],
+    }
+    now_q = [r["q"] for r in result.get("rows", [])]
+    base_rows = {r["q"]: r for r in baseline.get("rows", [])}
+    if set(now_q) != set(base_rows) or baseline.get("k") != result.get("k"):
+        out.update(verdict="NOT COMPARABLE", added=len(set(now_q) - set(base_rows)), removed=len(set(base_rows) - set(now_q)))
+        if baseline.get("k") != result.get("k"):
+            out["k_differs"] = [baseline.get("k"), result.get("k")]
+        return out
+    for n, r in enumerate(result["rows"], 1):
+        before = base_rows[r["q"]].get("rank")
+        if before != r["rank"]:
+            out["changes"].append({"n": n, "q": r["q"], "rank_before": before, "rank_now": r["rank"]})
+    b, h = baseline.get("hits", 0), result.get("hits", 0)
+    out["verdict"] = "BELOW" if h < b else "ABOVE" if h > b else "HELD"
+    return out
 
 
 def save_result(cfg: Config, result: EvalResult) -> Path:

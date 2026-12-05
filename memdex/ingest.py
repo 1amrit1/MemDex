@@ -8,7 +8,7 @@ rebuilds are pruned. The oracle for all of it: an incremental index equals a ful
 
 A file that cannot be indexed (an image-only PDF, a locked one) is skipped with a WARNING, never an
 exception: the run continues, and the report carries the message to show (runbook 4.8 D13/D16). The one
-failure that is not per-file, PyMuPDF being absent, is checked before anything is purged or wiped.
+failure that is not per-file, PyMuPDF or openpyxl being absent, is checked before anything is purged or wiped.
 """
 
 from __future__ import annotations
@@ -22,11 +22,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from memdex import chunker, extract, store
-from memdex.chunker import chunk_markdown, chunk_pages, doc_date, is_superseded
+from memdex import chunker, extract, extract_xlsx, store
+from memdex.chunker import chunk_markdown, chunk_pages, chunk_sheets, doc_date, is_superseded
 from memdex.config import Config, Source
 from memdex.embedder import Embedder, ModelMissing
-from memdex.extract import ExtractError, PdfSupportMissing, extractor_version, pdf_available, read_document
+from memdex.extract import (
+    ExtractError,
+    ExtractorMissing,
+    PdfSupportMissing,
+    extractor_version,
+    internal_message,
+    kind_of,
+    pdf_available,
+    read_document,
+)
+from memdex.extract_xlsx import XlsxSupportMissing, xlsx_available
 
 BATCH = 64
 INDEX_SCHEMA = 2  # bump when chunk metadata or the id scheme changes: forces exactly one full rebuild
@@ -85,14 +95,15 @@ def _warning(rel: str, path: Path, code: str, status: int, message: str) -> dict
 
 def _preflight(cfg: Config) -> None:
     """Everything that must be true BEFORE anything is purged or the index is wiped."""
-    if any("pdf" in s.types for s in cfg.sources) and not pdf_available():
-        raise PdfSupportMissing()
+    for kind, available, missing in (("pdf", pdf_available, PdfSupportMissing), ("xlsx", xlsx_available, XlsxSupportMissing)):
+        if any(kind in s.types for s in cfg.sources) and not available():
+            raise missing()
 
 
 def _code_hash() -> str:
     """Fingerprint of the code that decides what a chunk is. Line endings are normalised first: ASOH's tree
     flips between LF and CRLF (git autocrlf, editors), and a flip alone must not force a full rebuild."""
-    raw = b"".join(Path(m.__file__).read_bytes().replace(b"\r\n", b"\n") for m in (chunker, extract))
+    raw = b"".join(Path(m.__file__).read_bytes().replace(b"\r\n", b"\n") for m in (chunker, extract, extract_xlsx))
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -113,8 +124,12 @@ class PlannedFile:
     collection: str
     fingerprint: dict
     status: str  # new | changed | unchanged
-    is_pdf: bool = False
+    kind: str = "text"  # "text" | "pdf" | "xlsx", from extract.kind_of
     chunks: list = field(default_factory=list)  # filled only for new / changed files
+
+    @property
+    def is_pdf(self) -> bool:
+        return self.kind == "pdf"
 
 
 @dataclass
@@ -149,8 +164,10 @@ def _chunk_meta(pf: PlannedFile, ch, i: int) -> dict:
         "source": str(pf.source.path),
         "project": pf.source.name,
         "collection": pf.collection,
-        "doc_date": doc_date(text),
-        "superseded": is_superseded(text),
+        # A workbook's cells are data, not a header: a status column holding SUPERSEDED in rows 1-9 would
+        # otherwise hide the whole file from search, and a date cell would become the "document date".
+        "doc_date": "" if pf.kind == "xlsx" else doc_date(text),
+        "superseded": False if pf.kind == "xlsx" else is_superseded(text),
         "content_hash": pf.doc.content_hash,
         "heading_path": ch.heading_path,
         "start_line": ch.start_line,
@@ -160,6 +177,11 @@ def _chunk_meta(pf: PlannedFile, ch, i: int) -> dict:
     }
     if pf.is_pdf:  # only PDF chunks carry `page` and `extractor`, so Markdown chunks stay exactly as they were
         meta["page"] = ch.page
+        meta["extractor"] = pf.fingerprint["extractor"]
+    elif pf.kind == "xlsx":  # likewise only workbook chunks carry sheet and row range, so the others stay byte-identical
+        meta["sheet"] = ch.sheet
+        meta["row_start"] = ch.row_start
+        meta["row_end"] = ch.row_end
         meta["extractor"] = pf.fingerprint["extractor"]
     return meta
 
@@ -191,7 +213,7 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
     for s_idx, source in enumerate(cfg.sources):
         for path, rel in discover(source):
             key = f"{s_idx}:{rel}"
-            is_pdf = path.suffix.lower() == ".pdf"
+            kind = kind_of(path)
             try:
                 doc = read_document(path)
             except OSError as exc:
@@ -202,16 +224,12 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
                 warnings.append(_warning(rel, path, exc.code, exc.status, exc.message))
                 unreadable.add(key)
                 continue
-            except PdfSupportMissing:
+            except ExtractorMissing:
                 raise
-            except Exception as exc:  # noqa: BLE001 - one bad PDF must not strand a half-built index
-                if not is_pdf:
+            except Exception as exc:  # noqa: BLE001 - one bad PDF or workbook must not strand a half-built index
+                if kind == "text":
                     raise
-                warnings.append(_warning(
-                    rel, path, "pdf_internal", 500,
-                    f"MemDex could not read {path.name} because of an internal error ({type(exc).__name__}: {exc}). "
-                    "This is a MemDex fault, not a problem with your file.",
-                ))
+                warnings.append(_warning(rel, path, f"{kind}_internal", 500, internal_message(path.name, exc)))
                 unreadable.add(key)
                 continue
             collection = source.collection_for(rel)
@@ -219,13 +237,17 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
                 "content_hash": doc.content_hash, "collection": collection,
                 "project": source.name, "path": str(path), "source": str(source.path),
             }
-            if is_pdf:
-                fp["extractor"] = extractor_version()
+            if kind != "text":
+                fp["extractor"] = extractor_version(kind)
             status = "unchanged" if _intact(stored.get(key), key, fp) else ("changed" if key in stored else "new")
-            pf = PlannedFile(key, s_idx, source, path, rel, doc, collection, fp, status, is_pdf)
+            pf = PlannedFile(key, s_idx, source, path, rel, doc, collection, fp, status, kind)
             if status != "unchanged":
-                pf.chunks = (chunk_pages(doc, title=rel, max_chars=cfg.max_chars) if is_pdf
-                             else chunk_markdown(doc.text, title=rel, max_chars=cfg.max_chars))
+                if kind == "pdf":
+                    pf.chunks = chunk_pages(doc, title=rel, max_chars=cfg.max_chars)
+                elif kind == "xlsx":
+                    pf.chunks = chunk_sheets(doc, title=rel, max_chars=cfg.max_chars)
+                else:
+                    pf.chunks = chunk_markdown(doc.text, title=rel, max_chars=cfg.max_chars)
                 if not pf.chunks:
                     skipped.append((str(path), "no content"))
                     unreadable.add(key)

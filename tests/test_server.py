@@ -113,6 +113,7 @@ def test_full_flow(server, tmp_path):
         "  - q: Skookumchuck rapids are best at a big flood tide\n    expect: [2026/notes.txt]\n  - q: completely unrelated zebra\n    expect: [nothing.md]\n", encoding="utf-8")
     code, ev = _call(base, "/api/eval/run", "POST", {})
     assert code == 200 and ev["result"]["n"] == 3 and ev["result"]["hits"] == 2 and ev["result"]["rows"][0]["rank"] == 1
+    assert ev["result"]["judged_on"] == "exact" and ev["result"]["hnsw"]["hits"] == 2 and ev["result"]["agreement"]["questions_differ"] == []
     assert _call(base, "/api/eval")[1]["result"]["recall_at_k"] == round(2 / 3, 4)
 
     assert _call(base, "/api/nope")[0] == 404
@@ -212,8 +213,8 @@ def test_upload_docx_is_415(server):
     base, _ = server
     code, r = _upload_pdf(base, [("notes.docx", b"PK\x03\x04 not really")])
     assert code == 415 and r["errors"][0]["error"] == (
-        "notes.docx: MemDex reads .md, .txt and .pdf files. Save it as PDF or plain text and add that. "
-        "(Word and Excel support is planned.)"
+        "notes.docx: MemDex reads .md, .txt, .pdf and .xlsx files. Save it as PDF or plain text and add that. "
+        "(Word support is planned.)"
     )
 
 
@@ -412,3 +413,97 @@ def test_upload_status_rule():
     assert _upload_status([], E(415, 500)) == 500
     assert _upload_status([], E(503, 415)) == 503
     assert _upload_status([], E(503, 500, 415)) == 500
+
+
+def test_health_prints_the_mcp_registration(server):
+    """The Health tab used to say 'Milestone 6 adds an MCP server'; it now carries the real commands (P1-10)."""
+    base, state = server
+    code, h = _call(base, "/api/health")
+    setup = h["setup"]
+    assert code == 200
+    assert "mcp --config" in setup["mcp"] and "claude mcp add" in setup["mcp"] and "Milestone 6" not in setup["mcp"]
+    desktop = json.loads(setup["mcp_desktop_json"])["mcpServers"]["memdex"]
+    # native Windows paths: json.dumps escapes the backslashes, which claude_desktop_config.json needs
+    assert desktop["args"] == ["mcp", "--config", str(state.cfg.path)]
+    assert desktop["command"] == str(state.memdex_exe())
+    assert "claude_desktop_config.json" in setup["mcp_where"]
+
+
+# ---- Excel workbooks (M7 Excel, P1-11) -----------------------------------------------------------------------------
+
+from xlsx_fixtures import ENCRYPTED_STUB, NOT_A_ZIP, workbook  # noqa: E402
+
+_SHEET = [["Item", "Amount"], ["Rent", 1200]]
+
+
+def test_upload_good_xlsx_is_200_and_saved(server):
+    base, state = server
+    code, r = _upload_pdf(base, [("budget.xlsx", workbook([("Budget", _SHEET)]))])
+    assert code == 200 and [s["name"] for s in r["saved"]] == ["budget.xlsx"] and r["saved"][0]["warnings"] == []
+    assert (state.cfg.sources_dir / "Docs" / "budget.xlsx").exists()
+
+
+def test_upload_encrypted_corrupt_and_oversize_xlsx_are_refused_and_not_written(server, monkeypatch):
+    base, state = server
+    code, r = _upload_pdf(base, [("locked.xlsx", ENCRYPTED_STUB), ("junk.xlsx", NOT_A_ZIP)])
+    assert code == 422 and r["saved"] == []
+    assert sorted((e["name"], e["code"], e["status"]) for e in r["errors"]) == [("junk.xlsx", "xlsx_corrupt", 422), ("locked.xlsx", "xlsx_encrypted", 422)]
+    monkeypatch.setattr("memdex.extract_xlsx.MAX_XLSX_BYTES", 100)
+    code, r = _upload_pdf(base, [("big.xlsx", workbook([("Budget", _SHEET)]))])
+    assert code == 413 and r["errors"][0]["code"] == "xlsx_too_large"
+    assert not list((state.cfg.sources_dir / "Docs").glob("*.xlsx"))
+
+
+@pytest.mark.parametrize("name,what", [("old.xls", ".xls"), ("book.xlsm", "macro-enabled .xlsm"), ("book.xlsb", "binary .xlsb")])
+def test_upload_old_excel_formats_are_415_with_the_save_as_text(server, name, what):
+    base, _ = server
+    code, r = _upload_pdf(base, [(name, b"x")])
+    assert code == 415 and r["errors"][0]["error"] == (
+        f"{name}: MemDex reads Excel workbooks saved as .xlsx, not {what}. Open it in Excel, use Save As > Excel Workbook (.xlsx), and add that.")
+
+
+def test_upload_xlsx_with_a_hidden_sheet_is_200_with_a_warning_on_the_saved_file(server):
+    base, _ = server
+    data = workbook([("Vis", _SHEET), ("Lookup", [["secret"]])], hidden=("Lookup",))
+    code, r = _upload_pdf(base, [("b.xlsx", data)])
+    assert code == 200
+    [w] = r["saved"][0]["warnings"]
+    assert (w["code"], w["status"]) == ("xlsx_hidden_sheets", 200)
+
+
+def test_upload_with_openpyxl_missing_writes_nothing_even_for_a_mixed_upload(server, monkeypatch):
+    base, state = server
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    code, r = _upload_pdf(base, [("a.md", b"# A\n\nsome text here\n"), ("b.xlsx", workbook([("S", _SHEET)]))])
+    assert code == 503 and "openpyxl package is missing" in r["error"]
+    assert not (state.cfg.sources_dir / "Docs" / "a.md").exists()
+
+
+def test_an_xlsx_extractor_fault_is_that_files_500_and_the_rest_still_save(server, monkeypatch):
+    base, state = server
+
+    def boom(data, name):
+        raise RuntimeError("openpyxl blew up")
+
+    monkeypatch.setattr("memdex.extract_xlsx.extract_xlsx", boom)
+    code, r = _upload_pdf(base, [("a.md", b"# A\n\nsome text here\n"), ("b.xlsx", b"x")])
+    assert [s["name"] for s in r["saved"]] == ["a.md"]
+    [e] = r["errors"]
+    assert (e["name"], e["status"], e["code"]) == ("b.xlsx", 500, "xlsx_internal")
+    assert "internal error (RuntimeError: openpyxl blew up)" in e["error"]
+    assert not (state.cfg.sources_dir / "Docs" / "b.xlsx").exists()
+
+
+def test_the_index_page_accepts_xlsx(server):
+    base, _ = server
+    page = urlopen(base + "/", timeout=10).read().decode("utf-8")
+    assert ".xlsx,.MD,.TXT,.PDF,.XLSX" in page and "sheet " in page and "Word support is planned" in page
+
+
+def test_an_uploaded_workbook_is_searchable_with_its_sheet_citation(server):
+    base, state = server
+    code, r = _upload_pdf(base, [("budget.xlsx", workbook([("Budget", _SHEET)]))], reindex="true")
+    assert code == 200 and r["reindex_started"] is True
+    _wait(state)
+    code, found = _call(base, "/api/search?q=Item+Rent+Amount&k=3")
+    assert code == 200 and found["hits"][0]["sheet"] == 1 and found["hits"][0]["heading_path"] == "budget.xlsx > sheet 1 of 1: Budget"

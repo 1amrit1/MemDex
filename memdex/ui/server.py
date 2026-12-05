@@ -27,8 +27,8 @@ from memdex import claude_settings as cs
 from memdex.config import Config, ConfigError
 from memdex.env import env_overrides
 from memdex.embedder import ModelMissing, model_present
-from memdex.extract import PDF_SUPPORT_MESSAGE, PdfSupportMissing, pdf_available
-from memdex.eval import EvalError, load_questions, load_last, run_eval, save_result
+from memdex.extract import ExtractorMissing, missing_support
+from memdex.eval import EvalError, load_questions, load_last, run_paired_eval, save_result
 from memdex.ingest import NothingToIngest, last_ingest, run_ingest
 from memdex.offline import is_blocked
 from memdex.projects import ProjectError, create_folder, create_project, list_projects, save_upload
@@ -64,8 +64,8 @@ def _ingest_error(exc: BaseException) -> dict:
         return {"status": 503, "code": "model_missing", "message": str(exc)}
     if isinstance(exc, NothingToIngest):
         return {"status": 409, "code": "nothing_to_ingest", "message": str(exc)}
-    if isinstance(exc, PdfSupportMissing):
-        return {"status": 503, "code": "pdf_support_missing", "message": str(exc)}
+    if isinstance(exc, ExtractorMissing):
+        return {"status": 503, "code": exc.code, "message": str(exc)}
     if isinstance(exc, ConfigError):
         return {"status": 500, "code": "config_error", "message": f"memdex.yaml could not be used: {exc}"}
     return {
@@ -140,7 +140,7 @@ class AppState:
             with self.lock:
                 report = run_ingest(self.cfg, self.embedder(), self.client())
             self.ingest_status.update(report=report.as_dict())
-        except (ModelMissing, NothingToIngest, ConfigError, PdfSupportMissing) as exc:
+        except (ModelMissing, NothingToIngest, ConfigError, ExtractorMissing) as exc:
             self.ingest_status.update(error=_ingest_error(exc))
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI, never swallowed silently
             self.ingest_status.update(error=_ingest_error(exc))
@@ -154,11 +154,14 @@ class AppState:
         file = Path(path) if path else cfg.eval_dir / "questions.yaml"
         k, questions = load_questions(file)
 
-        def fn(q: str, kk: int, collection: str | None, project: str | None):
-            hits, _ = self.do_search("eval", q, kk, collection, project, False)
-            return hits
-
-        result = run_eval(questions, fn, k, source=str(file))
+        with self.lock:  # one paired run (exact + search) blocks UI searches for about a second or two
+            coll = self.collection()
+            if coll is None:
+                raise NoIndex("index is empty - run an ingest first")
+            result = run_paired_eval(
+                questions, k, self.embedder(), coll, source=str(file),
+                on_search=lambda q, hits, ms, kk, c, p: log_query(cfg, "eval", q, hits, ms, kk, collection=c, project=p, superseded=False),
+            )
         save_result(cfg, result)
         return result.as_dict()
 
@@ -232,7 +235,14 @@ class AppState:
             "hook_json": json.dumps(hook, indent=2),
             "hook_where": "Claude Code reads <project>\\.claude\\settings.local.json (this machine only) or settings.json (shared). "
                           "Use the button below, or merge the 'hooks' key in by hand; then restart Claude Code in that folder.",
-            "mcp": "Milestone 6 adds an MCP server (`memdex mcp`) for Claude Code and Claude Desktop; until then use the CLI line or the hook.",
+            "mcp": f"claude mcp add --transport stdio --scope local memdex -- {exe_s} mcp{cfg_flag}",
+            # Native (backslash) paths on purpose: json.dumps escapes them, which is what claude_desktop_config.json needs.
+            "mcp_desktop_json": json.dumps(
+                {"mcpServers": {"memdex": {"command": str(self.memdex_exe()), "args": ["mcp", *(["--config", str(cfg.path)] if cfg.path else [])]}}},
+                indent=2,
+            ),
+            "mcp_where": "Claude Desktop > Settings > Developer > Edit Config (%APPDATA%\\Claude\\claude_desktop_config.json): "
+                         "merge the memdex entry into mcpServers, then quit and restart Claude Desktop. MemDex writes neither file.",
             "settings_button": f"The button writes only the file you choose, in the folder you choose, after copying the current file to {backup_dir}. "
                                "Pressing it twice adds nothing.",
             "settings_targets": cs.settings_targets(cfg),
@@ -386,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(str(exc), getattr(exc, "status", 400))
         if isinstance(exc, ConfigError):
             return self._error(f"memdex.yaml could not be used: {exc}", 500)
-        if isinstance(exc, PdfSupportMissing):
+        if isinstance(exc, ExtractorMissing):
             return self._error(str(exc), 503)
         traceback.print_exc()
         return self._error(
@@ -495,9 +505,11 @@ class Handler(BaseHTTPRequestHandler):
         reindex = fields.get("reindex", "false").lower() in ("1", "true", "on", "yes")
         if not files:
             return self._error("no files in the upload")
-        # PyMuPDF missing is server side for the whole request: refuse BEFORE anything is written (D16).
-        if any(f.lower().endswith(".pdf") for f, _ in files) and not pdf_available():
-            return self._error(PDF_SUPPORT_MESSAGE, 503)
+        # A reader's package missing (PyMuPDF, openpyxl) is server side for the whole request: refuse BEFORE
+        # anything is written (D16).
+        missing = missing_support([f for f, _ in files])
+        if missing is not None:
+            return self._error(str(missing), 503)
         saved, errors = [], []
         for filename, data in files:
             try:

@@ -20,7 +20,7 @@ import chromadb
 from chromadb.config import Settings
 
 COLLECTION = "memdex"
-SEARCH_CONFIG: dict = {}  # HNSW search settings MemDex wants on its collection; {} = Chroma defaults (ef_search 100). G-003 decides the value.
+SEARCH_CONFIG: dict = {"ef_search": 1000}  # G-003 (ASOH 2026-11-29): Chroma's default 100 missed true top-5 hits (27 vs 28/33 on identical indexes); 1000 matched exact search on every measured run, +1 ms/query, no size cost (P1-04).
 MANIFEST_KEY = "memdex_manifest"
 HNSW_FILES = frozenset({"header.bin", "data_level0.bin", "length.bin", "link_lists.bin", "index_metadata.pickle"})
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -193,7 +193,8 @@ def prune_orphan_segments(index_dir: Path) -> dict:
 def release_clients() -> None:
     """Close every Chroma system in this process so Windows lets go of the old segment's files (I19/I20).
 
-    Invalidates every client and collection held in the process: for the CLI only, never the UI server.
+    Invalidates every client and collection held in the process: for single-threaded callers (the CLI and `memdex mcp`),
+    never the threaded UI server. The caller must hold no reference to a client or collection when it calls this.
     """
     from chromadb.api.shared_system_client import SharedSystemClient
 

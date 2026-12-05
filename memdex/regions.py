@@ -25,11 +25,11 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 
 from memdex.extract import (
-    PDF_SUPPORT_MESSAGE,
     Document,
     ExtractError,
-    PdfSupportMissing,
-    pdf_internal_message,
+    ExtractorMissing,
+    internal_message,
+    kind_of,
     read_document,
 )
 
@@ -73,7 +73,16 @@ class Region:
 
 
 class RegionError(Exception):
-    """Raised with a message meant to be shown to the user as-is."""
+    """Raised with a message meant to be shown to the user as-is.
+
+    `status` and `code` follow the runbook 10.9 error contract so the MCP server can answer exactly as the web UI
+    does. The CLI ignores both: it prints the message and exits 2, as before.
+    """
+
+    def __init__(self, message: str, status: int = 400, code: str = "bad_request") -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
 
 
 def _rows(chroma_collection, rel_path: str | None = None) -> list[dict]:
@@ -104,17 +113,17 @@ def resolve_file(chroma_collection, needle: str) -> str:
     """One file, or an error naming the candidates - never a silent guess at which one was meant."""
     n = (needle or "").strip()
     if not n:
-        raise RegionError("name a file, e.g.: memdex outline CLAUDE.md")
+        raise RegionError("name a file, e.g.: memdex outline CLAUDE.md", 400, "bad_request")
     matches = list_files(chroma_collection, n)
     if not matches:
-        raise RegionError(f"no indexed file matches {n!r} - try: memdex outline --list")
+        raise RegionError(f"no indexed file matches {n!r} - try: memdex outline --list", 404, "not_found")
     if len(matches) > 1:
         exact = [m for m in matches if m.lower() == n.lower() or Path(m).name.lower() == n.lower()]
         if len(exact) == 1:
             return exact[0]
         joined = "\n  ".join(matches[:12])
         more = f"\n  ... and {len(matches) - 12} more" if len(matches) > 12 else ""
-        raise RegionError(f"{len(matches)} files match {n!r}:\n  {joined}{more}")
+        raise RegionError(f"{len(matches)} files match {n!r}:\n  {joined}{more}", 400, "ambiguous_file")
     return matches[0]
 
 
@@ -152,15 +161,17 @@ def _read_document(path: Path) -> Document:
     try:
         return read_document(path)
     except OSError as exc:
-        raise RegionError(f"cannot read {path}: {exc}") from None
+        # Moved or deleted since the last ingest: the index is stale, not the request wrong.
+        raise RegionError(f"cannot read {path}: {exc}. It was moved, deleted or locked after the last ingest: "
+                          "put it back or close what holds it, or run: memdex ingest", 409, "file_changed") from None
     except ExtractError as exc:
-        raise RegionError(exc.message) from None
-    except PdfSupportMissing:
-        raise RegionError(PDF_SUPPORT_MESSAGE) from None
-    except Exception as exc:  # noqa: BLE001 - a PDF reader fault is reported, not dumped as a traceback
-        if path.suffix.lower() != ".pdf":
+        raise RegionError(exc.message, 422, "unreadable") from None
+    except ExtractorMissing as exc:
+        raise RegionError(str(exc), 503, exc.code) from None
+    except Exception as exc:  # noqa: BLE001 - a PDF or workbook reader fault is reported, not dumped as a traceback
+        if kind_of(path) == "text":
             raise
-        raise RegionError(pdf_internal_message(path.name, exc)) from None
+        raise RegionError(internal_message(path.name, exc), 500, "internal") from None
 
 
 def _read_lines(path: Path, start: int, end: int) -> tuple[str, str, int, tuple[int, int]]:
@@ -174,7 +185,7 @@ def _read_lines(path: Path, start: int, end: int) -> tuple[str, str, int, tuple[
     lo = max(1, int(start))
     hi = min(len(lines), int(end) if end else len(lines))
     if lo > len(lines):
-        raise RegionError(f"{path.name} has {len(lines)} lines; line {lo} is past the end")
+        raise RegionError(f"{path.name} has {len(lines)} lines; line {lo} is past the end", 400, "bad_request")
     touched = [p.number for p in doc.pages if p.kind == "text" and p.start_line <= hi and p.end_line >= lo]
     pages = (min(touched), max(touched)) if touched else (0, 0)
     return "\n".join(lines[lo - 1 : hi]), doc.content_hash, len(lines), pages
@@ -191,21 +202,21 @@ def show(
     """One region of one file, read from disk. Exactly one selector, or the whole file when none is given."""
     rows = _rows(chroma_collection, rel_path)
     if not rows:
-        raise RegionError(f"{rel_path} is not in the index")
+        raise RegionError(f"{rel_path} is not in the index", 404, "not_found")
     path = Path(str(rows[0].get("path", "")))
     stored_hash = str(rows[0].get("content_hash", ""))
 
     if chunk is not None:
         picked = [r for r in rows if int(r.get("chunk", -1)) == int(chunk)]
         if not picked:
-            raise RegionError(f"{rel_path} has no chunk {chunk} (it has {len(rows)})")
+            raise RegionError(f"{rel_path} has no chunk {chunk} (it has {len(rows)})", 404, "not_found")
         row = picked[0]
         hp, lo, hi = str(row.get("heading_path", "")), int(row["start_line"]), int(row["end_line"])
     elif heading:
         needle = heading.strip().lower()
         secs = [s for s in outline(chroma_collection, rel_path) if needle in s.heading_path.lower()]
         if not secs:
-            raise RegionError(f"no section of {rel_path} matches {heading!r} - run: memdex outline {rel_path}")
+            raise RegionError(f"no section of {rel_path} matches {heading!r} - run: memdex outline {rel_path}", 404, "not_found")
         hp, lo, hi = secs[0].heading_path, secs[0].start_line, secs[0].end_line
     elif lines:
         hp, lo, hi = f"{rel_path} > lines {lines[0]}-{lines[1]}", int(lines[0]), int(lines[1])

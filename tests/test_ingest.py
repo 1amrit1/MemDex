@@ -114,3 +114,112 @@ def test_missing_pymupdf_fails_before_the_old_index_is_wiped(tmp_path, fake_embe
     with pytest.raises(PdfSupportMissing):
         run_ingest(with_pdf, fake_embedder, client)
     assert store.get_collection(client).count() == count  # the previous index is intact
+
+
+# ---- Excel workbooks (M7 Excel, P1-11) -----------------------------------------------------------------------------
+
+from xlsx_fixtures import ENCRYPTED_STUB, NOT_A_ZIP, workbook  # noqa: E402
+
+SHEET = [["Item", "Amount"], ["Rent", 1200], ["Utilities", 85]]
+
+
+def _xlsx_setup(tmp_path, types="[md, pdf, xlsx]"):
+    cfg = _setup(tmp_path, types=types, with_pdfs=False)
+    (tmp_path / "docs" / "good.pdf").write_bytes(text_pdf([good("alpha"), good("bravo")]))
+    (tmp_path / "docs" / "budget.xlsx").write_bytes(workbook([("Budget", SHEET), ("Notes", [["Remember the deposit"]])]))
+    return cfg
+
+
+def test_xlsx_chunks_carry_sheet_rows_and_extractor(tmp_path, fake_embedder):
+    cfg = _xlsx_setup(tmp_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, fake_embedder, client)
+    rows = _rows(client, "budget.xlsx")
+    assert len(rows) == 2
+    metas = sorted((m for _, m in rows.values()), key=lambda m: m["chunk"])
+    assert [m["sheet"] for m in metas] == [1, 2]
+    assert (metas[0]["row_start"], metas[0]["row_end"]) == (1, 3)
+    assert metas[0]["heading_path"] == "budget.xlsx > sheet 1 of 2: Budget"
+    assert metas[0]["extractor"] == extract.extractor_version("xlsx") and metas[0]["extractor"].startswith("openpyxl ")
+    assert "page" not in metas[0]
+
+
+def test_md_and_pdf_chunks_are_identical_with_and_without_xlsx_in_types(tmp_path, fake_embedder):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    plain = _setup(tmp_path / "a", types="[md, pdf]", with_pdfs=False)
+    (tmp_path / "a" / "docs" / "good.pdf").write_bytes(text_pdf([good("alpha"), good("bravo")]))
+    with_x = _setup(tmp_path / "b", types="[md, pdf, xlsx]", with_pdfs=False)
+    (tmp_path / "b" / "docs" / "good.pdf").write_bytes(text_pdf([good("alpha"), good("bravo")]))
+    (tmp_path / "b" / "docs" / "budget.xlsx").write_bytes(workbook([("Budget", SHEET)]))
+    ca, cb = store.open_client(plain.index_dir), store.open_client(with_x.index_dir)
+    run_ingest(plain, fake_embedder, ca)
+    run_ingest(with_x, fake_embedder, cb)
+
+    def strip(rows):
+        # the source folder differs between the two trees, so compare everything except the absolute paths
+        return {i: (d, {k: v for k, v in m.items() if k not in ("path", "source")}) for i, (d, m) in rows.items()}
+
+    ra = {i: v for i, v in strip(_rows(ca)).items()}
+    rb = {i: v for i, v in strip(_rows(cb)).items() if "budget.xlsx" not in i}
+    assert ra == rb and len(ra) > 0
+
+
+def test_cells_never_set_superseded_or_doc_date(tmp_path, fake_embedder):
+    cfg = _setup(tmp_path, types="[md, xlsx]", with_pdfs=False)
+    (tmp_path / "docs" / "status.xlsx").write_bytes(
+        workbook([("S", [["Status", "Date"], ["SUPERSEDED", "2026-11-29"], ["open", "2026-12-01"]])]))
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, fake_embedder, client)
+    for _, m in _rows(client, "status.xlsx").values():
+        assert m["superseded"] is False and m["doc_date"] == ""
+
+
+def test_encrypted_and_corrupt_workbooks_warn_with_their_codes_and_the_run_completes(tmp_path, fake_embedder):
+    cfg = _xlsx_setup(tmp_path)
+    (tmp_path / "docs" / "locked.xlsx").write_bytes(ENCRYPTED_STUB)
+    (tmp_path / "docs" / "junk.xlsx").write_bytes(NOT_A_ZIP)
+    report = run_ingest(cfg, fake_embedder, store.open_client(cfg.index_dir))
+    by_name = {w["rel_path"]: w for w in report.warnings}
+    assert (by_name["locked.xlsx"]["code"], by_name["locked.xlsx"]["status"]) == ("xlsx_encrypted", 422)
+    assert (by_name["junk.xlsx"]["code"], by_name["junk.xlsx"]["status"]) == ("xlsx_corrupt", 422)
+    assert report.files == 3  # notes.md, good.pdf, budget.xlsx
+
+
+def test_an_unexpected_xlsx_extractor_error_becomes_a_500_warning(tmp_path, fake_embedder, monkeypatch):
+    from memdex import extract_xlsx
+
+    cfg = _xlsx_setup(tmp_path)
+
+    def explode(data, name):
+        raise RuntimeError("openpyxl blew up")
+
+    monkeypatch.setattr(extract_xlsx, "extract_xlsx", explode)
+    report = run_ingest(cfg, fake_embedder, store.open_client(cfg.index_dir))
+    [w] = report.warnings
+    assert (w["rel_path"], w["code"], w["status"]) == ("budget.xlsx", "xlsx_internal", 500)
+    assert "internal error (RuntimeError: openpyxl blew up)" in w["message"]
+    assert report.files == 2
+
+
+def test_missing_openpyxl_fails_before_the_old_index_is_wiped(tmp_path, fake_embedder, monkeypatch):
+    from memdex.extract_xlsx import XlsxSupportMissing
+
+    md_only = _setup(tmp_path, types="[md]", with_pdfs=False)
+    client = store.open_client(md_only.index_dir)
+    run_ingest(md_only, fake_embedder, client)
+    count = store.get_collection(client).count()
+    assert count > 0
+    with_x = _setup(tmp_path, types="[md, xlsx]", with_pdfs=False)
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    with pytest.raises(XlsxSupportMissing):
+        run_ingest(with_x, fake_embedder, client)
+    assert store.get_collection(client).count() == count
+
+
+def test_a_second_run_leaves_the_workbook_unchanged_and_embeds_nothing(tmp_path, fake_embedder):
+    cfg = _xlsx_setup(tmp_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, fake_embedder, client)
+    again = run_ingest(cfg, fake_embedder, client)
+    assert again.mode == "incremental" and again.files_unchanged == 3 and again.chunks_embedded == 0

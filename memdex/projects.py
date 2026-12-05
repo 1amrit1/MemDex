@@ -1,7 +1,7 @@
 """Projects = folders under data_dir/sources, created and filled through the web UI.
 
 The UI never edits anything outside data_dir/sources. Sub-folders are plain folders; nesting is allowed.
-md, txt and pdf are accepted; Word and Excel need extractors that do not exist yet.
+md, txt, pdf and xlsx are accepted; Word needs an extractor that does not exist yet.
 """
 
 from __future__ import annotations
@@ -12,11 +12,12 @@ import traceback
 from pathlib import Path
 
 from memdex.config import PROJECT_TYPES, Config
-from memdex.extract import ExtractError, PdfSupportMissing, extract_pdf, pdf_internal_message
+from memdex.extract import ExtractError, ExtractorMissing, extract_pdf, internal_message, kind_of
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,62}$")
 FILENAME = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,150}$")
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+OLD_EXCEL = {"xls": ".xls", "xlsm": "macro-enabled .xlsm", "xlsb": "binary .xlsb"}
 
 
 class ProjectError(ValueError):
@@ -48,10 +49,16 @@ def validate_filename(filename: str) -> str:
         raise ProjectError(f"invalid file name: {filename!r}")
     ext = Path(name).suffix.lower().lstrip(".")
     if ext not in PROJECT_TYPES:
+        if ext in OLD_EXCEL:  # a specific text: the user has the fix one menu away in Excel
+            raise ProjectError(
+                f"{name}: MemDex reads Excel workbooks saved as .xlsx, not {OLD_EXCEL[ext]}. "
+                "Open it in Excel, use Save As > Excel Workbook (.xlsx), and add that.",
+                415, "unsupported_type",
+            )
         exts = ["." + t for t in PROJECT_TYPES]
         accepted = ", ".join(exts[:-1]) + f" and {exts[-1]}"
         raise ProjectError(
-            f"{name}: MemDex reads {accepted} files. Save it as PDF or plain text and add that. (Word and Excel support is planned.)",
+            f"{name}: MemDex reads {accepted} files. Save it as PDF or plain text and add that. (Word support is planned.)",
             415, "unsupported_type",
         )
     return name
@@ -99,23 +106,28 @@ def save_upload(cfg: Config, project: str, folder: str, filename: str, data: byt
         raise ProjectError(f"project not found: {project}")
     rel_folder = validate_folder(folder)
     name = validate_filename(filename)
-    is_pdf = name.lower().endswith(".pdf")
-    if not is_pdf and len(data) > MAX_UPLOAD_BYTES:
+    kind = kind_of(name)
+    if kind == "text" and len(data) > MAX_UPLOAD_BYTES:  # a PDF and a workbook have limits of their own
         raise ProjectError(f"{name} is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB", 413, "too_large")
     if not data.strip():
         raise ProjectError(f"{name} is empty")
     warnings: list[dict] = []
-    if is_pdf:
-        # Checked BEFORE anything is written: a PDF that would only be skipped at ingest must not land in the project.
+    if kind != "text":
+        # Checked BEFORE anything is written: a PDF or workbook that would only be skipped at ingest must not land in the project.
         try:
-            warnings = list(extract_pdf(data, name).warnings)
+            if kind == "pdf":
+                warnings = list(extract_pdf(data, name).warnings)
+            else:
+                from memdex.extract_xlsx import extract_xlsx  # lazy: keeps openpyxl out of every import of this module
+
+                warnings = list(extract_xlsx(data, name).warnings)
         except ExtractError as exc:
             raise ProjectError(exc.message, exc.status, exc.code) from None
-        except PdfSupportMissing:
+        except ExtractorMissing:
             raise  # server side (503) for the whole request; the server checks this before writing anything
-        except Exception as exc:  # noqa: BLE001 - an unexpected PDF reader fault is this file's 500, not the whole request's
+        except Exception as exc:  # noqa: BLE001 - an unexpected reader fault is this file's 500, not the whole request's
             traceback.print_exc(file=sys.stderr)
-            raise ProjectError(pdf_internal_message(name, exc), 500, "pdf_internal") from None
+            raise ProjectError(internal_message(name, exc), 500, f"{kind}_internal") from None
     target = (base / rel_folder / name) if rel_folder else (base / name)
     target.parent.mkdir(parents=True, exist_ok=True)
     replaced = target.exists()

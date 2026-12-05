@@ -9,9 +9,10 @@
 sources:
   - path: C:\Users\you\Documents\notes
     name: notes          # the "project" name shown in the UI and stored on every chunk (default: folder name)
-    types: [md]          # md, txt and pdf are readable; add pdf here to index PDFs (text-layer PDFs only, no OCR).
-                         # xlsx and docx are refused at load: Word and Excel support is planned.
-                         # A PDF over 50 MB or 500 pages, scanned, encrypted or damaged is skipped with a warning.
+    types: [md]          # md, txt, pdf and xlsx are readable; add pdf to index PDFs (text-layer PDFs only, no OCR)
+                         # and xlsx to index Excel workbooks (saved results only; .xls, .xlsm and .xlsb are refused).
+                         # docx is refused at load: Word support is planned.
+                         # A PDF or workbook over its size limit, scanned, encrypted or damaged is skipped with a warning.
     include: ["**"]
     exclude: [".claude/**", "_BACKUPS/**"]
     collections:         # first match wins; no match -> references

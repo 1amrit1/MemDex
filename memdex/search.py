@@ -24,6 +24,9 @@ class Hit:
     superseded: bool
     id: str
     page: int = 0  # PDF page; 0 for Markdown and text
+    sheet: int = 0  # workbook sheet (tab order) and its first and last row; 0 for everything but .xlsx
+    row_start: int = 0
+    row_end: int = 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -46,6 +49,29 @@ def build_where(collection: str | None = None, project: str | None = None, inclu
     return conds[0] if len(conds) == 1 else {"$and": conds}
 
 
+def hit_from_record(id_, doc, meta, score: float) -> Hit:
+    """The one place a stored record becomes a Hit, shared by HNSW `search` and the exact eval pass, so the two
+    cannot drift apart in a field (the way `page`, then `sheet`/`row_*`, were each added to one path first)."""
+    return Hit(
+        score=score,
+        rel_path=str(meta.get("rel_path", "")),
+        path=str(meta.get("path", "")),
+        heading_path=str(meta.get("heading_path", "")),
+        start_line=int(meta.get("start_line", 0)),
+        end_line=int(meta.get("end_line", 0)),
+        collection=str(meta.get("collection", "")),
+        project=str(meta.get("project", "")),
+        text=doc or "",
+        doc_date=str(meta.get("doc_date", "")),
+        superseded=bool(meta.get("superseded", False)),
+        id=str(id_),
+        page=int(meta.get("page", 0) or 0),
+        sheet=int(meta.get("sheet", 0) or 0),
+        row_start=int(meta.get("row_start", 0) or 0),
+        row_end=int(meta.get("row_end", 0) or 0),
+    )
+
+
 def search(
     embedder,
     chroma_collection,
@@ -64,26 +90,10 @@ def search(
         where=build_where(collection, project, include_superseded),
         include=["documents", "metadatas", "distances"],
     )
-    hits: list[Hit] = []
-    for id_, doc, meta, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0]):
-        hits.append(
-            Hit(
-                score=round(1.0 - float(dist), 4),
-                rel_path=str(meta.get("rel_path", "")),
-                path=str(meta.get("path", "")),
-                heading_path=str(meta.get("heading_path", "")),
-                start_line=int(meta.get("start_line", 0)),
-                end_line=int(meta.get("end_line", 0)),
-                collection=str(meta.get("collection", "")),
-                project=str(meta.get("project", "")),
-                text=doc or "",
-                doc_date=str(meta.get("doc_date", "")),
-                superseded=bool(meta.get("superseded", False)),
-                id=str(id_),
-                page=int(meta.get("page", 0) or 0),
-            )
-        )
-    return hits
+    return [
+        hit_from_record(id_, doc, meta, round(1.0 - float(dist), 4))
+        for id_, doc, meta, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
+    ]
 
 
 def _body_without_citation(h: Hit) -> str:
@@ -116,7 +126,8 @@ def as_context(hits: list[Hit], query: str) -> str:
     out = [f"## MemDex results for: {query}", ""]
     for n, h in enumerate(hits, 1):
         flag = " (SUPERSEDED)" if h.superseded else ""
-        place = f"page {h.page}" if h.page else f"lines {h.start_line}-{h.end_line}"
+        place = (f"sheet {h.sheet}, rows {h.row_start}-{h.row_end}" if h.sheet
+                 else f"page {h.page}" if h.page else f"lines {h.start_line}-{h.end_line}")
         where = f"score {h.score:.3f} · {place} · {h.collection}"
         if h.project:
             where += f" · project {h.project}"
@@ -154,5 +165,5 @@ def as_table(hits: list[Hit]) -> str:
         tail = h.heading_path.split(" > ")[-1]
         flag = " [SUPERSEDED]" if h.superseded else ""
         proj = f" ({h.project})" if h.project else ""
-        lines.append(f"{n}. {h.score:.3f}  {h.collection:<11}{h.rel_path}:{f'p{h.page}' if h.page else f'{h.start_line}-{h.end_line}'}  | {tail}{proj}{flag}")
+        lines.append(f"{n}. {h.score:.3f}  {h.collection:<11}{h.rel_path}:{f's{h.sheet}:{h.row_start}-{h.row_end}' if h.sheet else f'p{h.page}' if h.page else f'{h.start_line}-{h.end_line}'}  | {tail}{proj}{flag}")
     return "\n".join(lines)

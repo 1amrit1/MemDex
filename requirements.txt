@@ -1,5 +1,8 @@
 chromadb==1.5.9
 pymupdf==1.28.2
+# Excel (.xlsx) reading. Pinned: chunk text and `show` line numbers depend on what openpyxl returns. MIT.
+openpyxl==3.1.5
+et-xmlfile==2.0.0  # openpyxl's one dependency, pinned so the installer is reproducible. MIT.
 pyyaml>=6.0
 typer>=0.12
 pytest>=8

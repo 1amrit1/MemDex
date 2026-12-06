@@ -14,7 +14,7 @@ Milestone 2 — `search`, `rules`, `eval`, `log`, the local web **UI** with uplo
 
 | Phase | Scope |
 |---|---|
-| 1 | Docs: Markdown → txt → PDF → Excel (.xlsx); search + rules retrieval; Claude Code integration; MCP server |
+| 1 | Docs: Markdown → txt → PDF → Excel (.xlsx) → Word (.docx); search + rules retrieval; Claude Code integration; MCP server |
 | 2 | Code as a second source type (AST-aware chunking) |
 | 3 | Local LLM over the index; later, fine-tuning |
 
@@ -50,7 +50,7 @@ memdex log -n 20                                    # who queried what, and what
 | Tab | What it does |
 |---|---|
 | **Search** (default) | Query box with collection / project / top-k filters and a *Copy as context* button that yields a Markdown block to paste into Claude (each hit's path appears once, in its heading) |
-| **Upload** | Create a **project**, create nested **folders**, upload `.md` / `.txt` / `.pdf` / `.xlsx` files, optionally re-index straight away |
+| **Upload** | Create a **project**, create nested **folders**, upload `.md` / `.txt` / `.pdf` / `.xlsx` / `.docx` files, optionally re-index straight away |
 | **Health / connection** | Index path, whether it opens, file/chunk counts per collection and project, chunk size, size on disk, orphan HNSW folders, last ingest, plus **copy-paste snippets to connect Claude Code** |
 | **Query log** | The last N queries (default 5) with the caller — `cli`, `hook`, `mcp`, `ui`, `eval` — latency and top hits. This is where you watch Claude Code pull from the index |
 | **Eval** | exact recall@k and MRR (the judged score) beside the search's own, the questions where they differ, and the top 3 results per question |
@@ -120,7 +120,7 @@ Precedence for settings: real environment variables > `.env` > `memdex.yaml` > b
 ## How it works
 
 1. **Discover** — walk each source folder (and every UI project); keep files matching `types` / `include` / `exclude`.
-2. **Chunk** — split Markdown at H1–H3 headings (a PDF is chunked one page at a time, never across a page, and its sections are named `page N of M`); pack each section into chunks of at most `max_chars`, cutting only between paragraphs, tables and code blocks. Every chunk carries its heading path (`file > Part 1 > 1.3`), source line range, project and collection.
+2. **Chunk** — split Markdown at H1–H3 headings (a PDF is chunked one page at a time, never across a page, and its sections are named `page N of M`; a Word document is split at its Word headings (Heading 1–3) exactly like Markdown and cited the same way: `notes.docx > Heading`, lines); pack each section into chunks of at most `max_chars`, cutting only between paragraphs, tables and code blocks. Every chunk carries its heading path (`file > Part 1 > 1.3`), source line range, project and collection.
 3. **Embed** — `all-MiniLM-L6-v2` (ONNX, 384 dims) runs locally. Chunks longer than the model's 256-token window are counted and reported; the default `max_chars` of 700 keeps that near zero for Markdown.
 4. **Store** — one embedded Chroma collection (cosine); MemDex's collection and project are metadata fields, so scores stay comparable and any filter is a `where` clause.
 5. **Retrieve** — the question is embedded the same way; the nearest chunks come back with file, heading path and line range as the citation. Files marked `SUPERSEDED` are excluded unless asked for.
@@ -160,6 +160,25 @@ Add `xlsx` to a source's `types` (projects created in the UI accept `.xlsx` alre
 
 Not read: images, shapes, charts, comments, data-validation lists, defined names, and hidden rows or columns (those ARE indexed). A merged cell is read once, at its top-left cell. Number formats are not applied (a cell showing `25%` is indexed as `0.25`). A workbook's cells are never read as a document date or a `SUPERSEDED` marker. If openpyxl is missing, ingest fails before the old index is touched (`pip install -r requirements.txt`).
 
+## Word documents
+
+Add `docx` to a source's `types` (projects created in the UI accept `.docx` already). MemDex reads the document with the Python standard library (a `.docx` is a zip of XML), so nothing extra is installed. `.doc` and `.docm` are refused with a "Save As .docx" message.
+
+A Word hit is cited like a Markdown hit: `notes.docx > Heading 1 > Heading 2`, with `lines a-b` (CLI `notes.docx:a-b`). There are no page numbers: a `.docx` does not store pages, Word works them out when it opens the file. The lines are lines of the extracted text, which `memdex show notes.docx` prints. A document with no headings is cited as `notes.docx` alone.
+
+| Document | What happens |
+|---|---|
+| Headings | A paragraph is a heading when it has a Word outline level, or uses a style named `Heading 1`-`Heading 9` (or one based on such a style). Levels 1-3 open a section; level 4 and deeper stay inside their section. Title and Subtitle are body text. Word text is never read as Markdown, so a heading `Learn C#` keeps its `#` |
+| Lists and tables | A list item is `- text` or `1. text`, two spaces of indent per level; a table row is one line `\| a \| b \|` |
+| Text boxes, footnotes, endnotes | Read; footnotes and endnotes come at the end under `Footnotes` / `Endnotes` |
+| Comments, headers, footers, images, charts | Not indexed, with no warning |
+| Tracked changes | Indexed as if all were accepted (deleted text left out), with a warning |
+| Password-protected, damaged, a Word 97-2003 file renamed `.docx`, or no text | Refused (upload: HTTP 422; folder ingest: skipped with a warning); a document of only images is refused too, since there is no OCR |
+| Over 50 MB, or over 800,000 characters of text | Refused (upload: HTTP 413) |
+| Word's `~$name.docx` lock file | Skipped by ingest, with no warning |
+
+`docx` is not switched on in any config by default: enable it, exclude the documents you do not want indexed (for example a folder of resumes), then run `memdex eval` to check retrieval before relying on it.
+
 ## Measuring retrieval
 
 Retrieval quality is the thing worth measuring, so it ships with an eval set rather than a claim:
@@ -179,7 +198,7 @@ MemDex widens Chroma's search to `ef_search 1000` (Chroma's default, 100, missed
 ## Tests
 
 ```powershell
-pytest     # 409 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs and workbooks are built in the tests)
+pytest     # 503 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs, workbooks and Word documents are built in the tests)
 ```
 
 ## Licence

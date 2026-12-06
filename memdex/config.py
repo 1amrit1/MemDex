@@ -20,10 +20,10 @@ DEFAULT_CONFIG = "memdex.yaml"
 FALLBACK_COLLECTION = "references"
 ARCHIVE_COLLECTION = "archive"  # hidden from search unless named or opted into (runbook 3.3)
 PROJECT_COLLECTION = "docs"  # collection for files uploaded through the UI
-# File types the ingester can read: md and txt as text, pdf and xlsx through memdex/extract.py and
-# memdex/extract_xlsx.py (Milestone 7). Word needs an extractor of its own. Anything outside this tuple is
-# refused when memdex.yaml loads, because ingest would otherwise read a .docx's bytes as UTF-8 text and index garbage.
-SUPPORTED_TYPES = ("md", "txt", "pdf", "xlsx")
+# File types the ingester can read: md and txt as text, pdf, xlsx and docx through memdex/extract.py,
+# memdex/extract_xlsx.py and memdex/extract_docx.py (Milestone 7). Anything outside this tuple is refused when
+# memdex.yaml loads, because ingest would otherwise read a .doc's bytes as UTF-8 text and index garbage.
+SUPPORTED_TYPES = ("md", "txt", "pdf", "xlsx", "docx")
 PROJECT_TYPES = SUPPORTED_TYPES  # what the UI accepts - the same set until a type is UI-only
 # all-MiniLM-L6-v2 reads 256 tokens; on ASOH's Markdown corpus 700 chars truncated 0.4% of chunks vs 14% at 1000
 DEFAULT_MAX_CHARS = 700
@@ -163,7 +163,7 @@ def _source_types(raw: object, n: int) -> tuple[str, ...]:
         raise ConfigError(
             f"source #{n} lists type(s) {', '.join('.' + t for t in unsupported)} that MemDex cannot read "
             f"(supported: {', '.join('.' + t for t in SUPPORTED_TYPES)}). "
-            "Save .xls, .xlsm and .xlsb workbooks as .xlsx. Word support is planned; until then those files would be indexed as binary garbage."
+            "Save .xls, .xlsm and .xlsb workbooks as .xlsx, and .doc and .docm documents as .docx."
         )
     return types
 

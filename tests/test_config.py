@@ -67,17 +67,24 @@ def test_source_name_defaults_to_folder_and_projects_are_appended(tmp_path):
     assert cfg.sources[1].kind == "project" and cfg.sources[1].default_collection == "docs"
 
 
-@pytest.mark.parametrize("declared,named", [("xls", ".xls"), (".XLSM", ".xlsm"), ("docx", ".docx")])
+@pytest.mark.parametrize("declared,named", [("xls", ".xls"), (".XLSM", ".xlsm"), ("doc", ".doc"), (".DOCM", ".docm")])
 def test_unreadable_source_type_is_refused(tmp_path, declared, named):
     with pytest.raises(ConfigError) as err:
         load_config(_write(tmp_path, f"sources:\n  - path: docs\n    types: [{declared}]\n"))
-    assert named in str(err.value) and "source #1" in str(err.value) and "Word support is planned" in str(err.value)
+    assert named in str(err.value) and "source #1" in str(err.value)
+    assert "Save .xls, .xlsm and .xlsb workbooks as .xlsx, and .doc and .docm documents as .docx." in str(err.value)
+    assert "Word support is planned" not in str(err.value)
 
 
 def test_mixed_types_name_only_the_unreadable_one(tmp_path):
     with pytest.raises(ConfigError) as err:
         load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, xls]\n"))
-    assert ".xls " in str(err.value) and "(supported: .md, .txt, .pdf, .xlsx)" in str(err.value)
+    assert ".xls " in str(err.value) and "(supported: .md, .txt, .pdf, .xlsx, .docx)" in str(err.value)
+
+
+def test_docx_is_a_supported_source_type(tmp_path):
+    cfg = load_config(_write(tmp_path, "sources:\n  - path: docs\n    types: [md, .DOCX]\n"))
+    assert cfg.sources[0].types == ("md", "docx")
 
 
 def test_xlsx_is_a_supported_source_type(tmp_path):

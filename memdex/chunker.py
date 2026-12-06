@@ -2,7 +2,8 @@
 
 A file is split into sections at H1-H3 headings. Each section is packed into chunks of at most
 `max_chars`, cutting only between blocks (paragraphs, tables, fenced code), so a table or code
-block is never split unless that one block alone is larger than `max_chars`.
+block is never split unless that one block alone is larger than `max_chars`. A Word document is chunked by
+`chunk_word` from the heading structure its extractor found, with the same H1-H3 rule.
 """
 
 from __future__ import annotations
@@ -334,6 +335,40 @@ def chunk_sheets(doc, title: str, max_chars: int = 1000) -> list[Chunk]:
             size += added
         if group:
             emit()
+    return chunks
+
+
+def chunk_word(doc, title: str, max_chars: int = 1000) -> list[Chunk]:
+    """Chunks for an extracted Word document (`memdex.extract.Document`), split at its Word headings.
+
+    Word text is never parsed as Markdown: a heading `Learn C#` would lose its `#`, and a body line that starts
+    with `# ` would become a heading and re-root every citation below it. The headings are the extractor's
+    `WordBlock`s instead. Levels 1-3 open a section exactly as `chunk_markdown` does; a level 4+ heading stays
+    inside its section as a content line. A document with no headings is cited by its file name alone.
+    """
+    lines = doc.text.splitlines()
+    stack: list[str] = []
+    sections: list[tuple[str, list[_Block]]] = []
+    current: list[_Block] = []
+    current_path = title
+
+    for b in doc.blocks:
+        if b.kind == "heading" and 1 <= b.level <= SECTION_LEVEL:
+            if current:
+                sections.append((current_path, current))
+            level = b.level
+            # the same stack rule as chunk_markdown, so a Word and a Markdown file cite alike (a test locks them together)
+            stack = stack[: level - 1] + [""] * max(0, level - 1 - len(stack)) + [b.title]
+            current_path = " > ".join([title] + [s for s in stack if s])
+            current = []
+            continue
+        current.append(_Block(lines[b.start_line - 1 : b.end_line], b.start_line, b.end_line))
+    if current:
+        sections.append((current_path, current))
+
+    chunks: list[Chunk] = []
+    for heading_path, blocks in sections:
+        chunks.extend(_pack(heading_path, blocks, max_chars))
     return chunks
 
 

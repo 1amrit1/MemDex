@@ -388,6 +388,25 @@ def test_code_hash_ignores_line_endings(tmp_path, monkeypatch):
     assert ingest_module._code_hash() != lf_hash
 
 
+def test_a_change_to_the_word_reader_changes_the_code_hash_and_forces_a_full_rebuild(tmp_path, monkeypatch):
+    """Word chunks carry no extractor stamp (ASOH's D12), so the code hash is the only thing that re-reads a .docx."""
+    import types
+
+    from memdex import extract_docx
+
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    before = ingest_module._code_hash()
+    changed = tmp_path / "extract_docx.py"
+    changed.write_bytes(open(extract_docx.__file__, "rb").read() + b"# real change\n")
+    monkeypatch.setattr(ingest_module, "extract_docx", types.SimpleNamespace(__file__=str(changed)))
+    assert ingest_module._code_hash() != before
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    st = ingest_module.index_status(cfg, coll)
+    assert st["mode"] == "full" and "code" in st["full_reason"]
+
+
 def test_crash_mid_incremental_update_self_heals(tmp_path, monkeypatch):
     docs = _corpus(tmp_path)
     cfg = _cfg(tmp_path, docs)

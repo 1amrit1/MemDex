@@ -241,3 +241,70 @@ def test_an_oversize_pdf_page_splits_but_stays_on_its_page():
 
 def test_markdown_chunks_carry_no_page():
     assert {c.page for c in chunk_markdown(DOC, "doc.md", 2000)} == {0}
+
+
+# ---- Word documents (M7 Word, P1-12) -------------------------------------------------------------------------------
+
+from docx_fixtures import heading_styles, make_docx, p, styles_xml, table  # noqa: E402
+from memdex.chunker import chunk_word  # noqa: E402
+from memdex.extract_docx import extract_docx  # noqa: E402
+
+
+def _word(body: str, title: str = "x.docx", max_chars: int = 700):
+    doc = extract_docx(make_docx(body, styles_xml=styles_xml(heading_styles())), title)
+    return doc, chunk_word(doc, title, max_chars)
+
+
+def test_a_word_hit_is_cited_like_the_equivalent_markdown_file():
+    # the M7 Word success signal: the same structure gives the same heading paths and the same number of chunks
+    md = "# A\n\nbody a\n\n## B\n\nbody b\n\n### C\n\nbody c\n\n#### D\n\nbody d\n\n## B2\n\nbody b2\n"
+    body = (p("A", "Heading1") + p("body a") + p("B", "Heading2") + p("body b") + p("C", "Heading3") + p("body c")
+            + p("D", "Heading4") + p("body d") + p("B2", "Heading2") + p("body b2"))
+    _, word = _word(body)
+    md_chunks = chunk_markdown(md, "x.md", 700)
+    assert [c.heading_path.split(" > ", 1)[1] for c in word] == [c.heading_path.split(" > ", 1)[1] for c in md_chunks]
+    assert len(word) == len(md_chunks)
+    assert all(c.page == 0 and c.sheet == 0 for c in word)
+
+
+def test_a_body_line_starting_with_hash_does_not_change_the_word_path():
+    _, chunks = _word(p("Real", "Heading1") + p("# not a heading") + p("tail"))
+    assert {c.heading_path for c in chunks} == {"x.docx > Real"} and "# not a heading" in chunks[0].text
+
+
+def test_a_heading_keeps_its_hash_characters():
+    _, chunks = _word(p("Learn C#", "Heading1") + p("body") + p("#1 — Drawing Room", "Heading1") + p("more"))
+    assert [c.heading_path for c in chunks] == ["x.docx > Learn C#", "x.docx > #1 — Drawing Room"]
+
+
+def test_a_word_file_with_no_headings_is_cited_by_its_name():
+    _, chunks = _word(p("just text") + p("and more"))
+    assert [c.heading_path for c in chunks] == ["x.docx"]
+
+
+def test_a_word_paragraph_over_the_budget_splits_within_it():
+    _, chunks = _word(p("Top", "Heading1") + p("word " * 600), max_chars=700)
+    assert len(chunks) > 1 and all(len(c.text) <= 700 for c in chunks)
+
+
+def test_a_word_table_that_fits_is_one_chunk():
+    _, chunks = _word(p("Top", "Heading1") + table([["a", "b"], ["c", "d"]]))
+    [c] = chunks
+    assert "| a | b |\n| c | d |" in c.text and (c.start_line, c.end_line) == (3, 4)
+
+
+def test_a_word_file_of_only_headings_gives_no_chunks():
+    _, chunks = _word(p("One", "Heading1") + p("Two", "Heading2"))
+    assert chunks == [] and chunk_markdown("# One\n\n## Two\n", "x.md", 700) == []
+
+
+def test_a_level_4_word_heading_is_content_of_its_section():
+    _, chunks = _word(p("Top", "Heading1") + p("Deep", "Heading4") + p("under deep"))
+    [c] = chunks
+    assert c.heading_path == "x.docx > Top" and "#### Deep" in c.text and "under deep" in c.text
+
+
+def test_word_chunk_lines_point_at_the_extracted_text():
+    doc, chunks = _word(p("Top", "Heading1") + p("first") + p("second"))
+    lines = doc.text.splitlines()
+    assert lines[chunks[0].start_line - 1] == "first" and lines[chunks[0].end_line - 1] == "second"

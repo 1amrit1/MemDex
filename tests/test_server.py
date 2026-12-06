@@ -209,18 +209,17 @@ def test_upload_oversize_pdf_is_413(server, monkeypatch):
     assert code == 413 and r["errors"][0]["code"] == "pdf_too_large"
 
 
-def test_upload_docx_is_415(server):
+def test_upload_rtf_is_415(server):
     base, _ = server
-    code, r = _upload_pdf(base, [("notes.docx", b"PK\x03\x04 not really")])
+    code, r = _upload_pdf(base, [("notes.rtf", b"not really rtf")])
     assert code == 415 and r["errors"][0]["error"] == (
-        "notes.docx: MemDex reads .md, .txt, .pdf and .xlsx files. Save it as PDF or plain text and add that. "
-        "(Word support is planned.)"
+        "notes.rtf: MemDex reads .md, .txt, .pdf, .xlsx and .docx files. Save it as PDF, Word (.docx) or plain text and add that."
     )
 
 
 def test_upload_mixed_failures_with_nothing_saved_is_400_and_each_entry_keeps_its_status(server):
     base, _ = server
-    code, r = _upload_pdf(base, [("scan.pdf", text_pdf([None])), ("notes.docx", b"x")])
+    code, r = _upload_pdf(base, [("scan.pdf", text_pdf([None])), ("notes.rtf", b"x")])
     assert code == 400 and sorted(e["status"] for e in r["errors"]) == [415, 422]
 
 
@@ -394,7 +393,7 @@ def test_upload_nothing_saved_with_a_server_fault_among_the_errors_is_500(server
         raise RuntimeError("mupdf blew up")
 
     monkeypatch.setattr("memdex.projects.extract_pdf", boom)
-    code, r = _upload_pdf(base, [("b.pdf", b"%PDF-1.4 x"), ("notes.docx", b"x")])
+    code, r = _upload_pdf(base, [("b.pdf", b"%PDF-1.4 x"), ("notes.rtf", b"x")])
     assert code == 500
     assert r["saved"] == []
     assert sorted(e["status"] for e in r["errors"]) == [415, 500]
@@ -497,7 +496,7 @@ def test_an_xlsx_extractor_fault_is_that_files_500_and_the_rest_still_save(serve
 def test_the_index_page_accepts_xlsx(server):
     base, _ = server
     page = urlopen(base + "/", timeout=10).read().decode("utf-8")
-    assert ".xlsx,.MD,.TXT,.PDF,.XLSX" in page and "sheet " in page and "Word support is planned" in page
+    assert ".xlsx,.docx,.MD,.TXT,.PDF,.XLSX,.DOCX" in page and "sheet " in page and "Word support is planned" not in page
 
 
 def test_an_uploaded_workbook_is_searchable_with_its_sheet_citation(server):
@@ -507,3 +506,72 @@ def test_an_uploaded_workbook_is_searchable_with_its_sheet_citation(server):
     _wait(state)
     code, found = _call(base, "/api/search?q=Item+Rent+Amount&k=3")
     assert code == 200 and found["hits"][0]["sheet"] == 1 and found["hits"][0]["heading_path"] == "budget.xlsx > sheet 1 of 1: Budget"
+
+
+# ---- Word uploads (M7 Word, P1-12) ---------------------------------------------------------------------------------
+
+from docx_fixtures import CFB_ENCRYPTED, NOT_A_ZIP as DOCX_NOT_A_ZIP, heading_styles, make_docx, p as docx_p, styles_xml  # noqa: E402
+
+
+def _word(body="Plan"):
+    return make_docx(docx_p(body, "Heading1") + docx_p("ferry at nine"), styles_xml=styles_xml(heading_styles()))
+
+
+def test_upload_good_docx_is_200_and_saved(server):
+    base, state = server
+    code, r = _upload_pdf(base, [("plan.docx", _word())])
+    assert code == 200 and [s["name"] for s in r["saved"]] == ["plan.docx"] and r["saved"][0]["warnings"] == []
+    assert (state.cfg.sources_dir / "Docs" / "plan.docx").exists()
+
+
+def test_upload_encrypted_corrupt_and_oversize_docx_are_refused_and_not_written(server, monkeypatch):
+    base, state = server
+    code, r = _upload_pdf(base, [("locked.docx", CFB_ENCRYPTED), ("junk.docx", DOCX_NOT_A_ZIP)])
+    assert code == 422 and r["saved"] == []
+    assert sorted((e["name"], e["code"], e["status"]) for e in r["errors"]) == [("junk.docx", "docx_corrupt", 422), ("locked.docx", "docx_encrypted", 422)]
+    monkeypatch.setattr("memdex.extract_docx.MAX_DOCX_BYTES", 100)
+    code, r = _upload_pdf(base, [("big.docx", _word())])
+    assert code == 413 and r["errors"][0]["code"] == "docx_too_large"
+    assert not list((state.cfg.sources_dir / "Docs").glob("*.docx"))
+
+
+@pytest.mark.parametrize("name, what", [("old.doc", "Word 97-2003 .doc"), ("macros.docm", "macro-enabled .docm")])
+def test_upload_doc_and_docm_are_415_with_their_texts(server, name, what):
+    base, _ = server
+    code, r = _upload_pdf(base, [(name, b"x")])
+    assert code == 415 and r["errors"][0]["error"] == (
+        f"{name}: MemDex reads Word documents saved as .docx, not {what}. "
+        "Open it in Word, use Save As > Word Document (.docx), and add that."
+    )
+
+
+def test_upload_docx_with_tracked_changes_is_200_with_a_warning_on_the_saved_file(server):
+    base, _ = server
+    data = make_docx(docx_p('<w:ins w:id="1"><w:r><w:t>added</w:t></w:r></w:ins>'))
+    code, r = _upload_pdf(base, [("edited.docx", data)])
+    assert code == 200 and r["saved"][0]["warnings"][0]["code"] == "docx_tracked_changes"
+
+
+def test_a_docx_extractor_fault_is_that_files_500(server, monkeypatch):
+    base, state = server
+
+    def boom(data, name):
+        raise RuntimeError("docx blew up")
+
+    monkeypatch.setattr("memdex.extract_docx.extract_docx", boom)
+    code, r = _upload_pdf(base, [("a.md", b"# A\n\nsome text here\n"), ("b.docx", b"x")])
+    assert code == 200 and [s["name"] for s in r["saved"]] == ["a.md"]
+    [e] = r["errors"]
+    assert (e["name"], e["status"], e["code"]) == ("b.docx", 500, "docx_internal")
+    assert not (state.cfg.sources_dir / "Docs" / "b.docx").exists()
+
+
+def test_an_uploaded_docx_is_searchable_with_its_word_citation(server):
+    base, state = server
+    code, r = _upload_pdf(base, [("plan.docx", _word())], reindex="true")
+    assert code == 200 and r["reindex_started"] is True
+    _wait(state)
+    code, found = _call(base, "/api/search?q=ferry+at+nine&k=3")
+    hit = found["hits"][0]
+    assert code == 200 and hit["heading_path"] == "plan.docx > Plan" and hit["page"] == 0 and hit["sheet"] == 0
+    assert hit["start_line"] <= hit["end_line"]

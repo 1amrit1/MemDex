@@ -6,7 +6,7 @@ rebuild happens on `--full`, when there is no index, or when the index manifest 
 chunk size, embedding model, schema) differs from what this run would build. Orphan HNSW folders left by
 rebuilds are pruned. The oracle for all of it: an incremental index equals a full rebuild of the same tree.
 
-A file that cannot be indexed (an image-only PDF, a locked one) is skipped with a WARNING, never an
+A file that cannot be indexed (an image-only PDF, a locked PDF, workbook or Word document) is skipped with a WARNING, never an
 exception: the run continues, and the report carries the message to show (runbook 4.8 D13/D16). The one
 failure that is not per-file, PyMuPDF or openpyxl being absent, is checked before anything is purged or wiped.
 """
@@ -22,8 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from memdex import chunker, extract, extract_xlsx, store
-from memdex.chunker import chunk_markdown, chunk_pages, chunk_sheets, doc_date, is_superseded
+from memdex import chunker, extract, extract_docx, extract_xlsx, store
+from memdex.chunker import chunk_markdown, chunk_pages, chunk_sheets, chunk_word, doc_date, is_superseded
 from memdex.config import Config, Source
 from memdex.embedder import Embedder, ModelMissing
 from memdex.extract import (
@@ -103,7 +103,7 @@ def _preflight(cfg: Config) -> None:
 def _code_hash() -> str:
     """Fingerprint of the code that decides what a chunk is. Line endings are normalised first: ASOH's tree
     flips between LF and CRLF (git autocrlf, editors), and a flip alone must not force a full rebuild."""
-    raw = b"".join(Path(m.__file__).read_bytes().replace(b"\r\n", b"\n") for m in (chunker, extract, extract_xlsx))
+    raw = b"".join(Path(m.__file__).read_bytes().replace(b"\r\n", b"\n") for m in (chunker, extract, extract_xlsx, extract_docx))
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -124,7 +124,7 @@ class PlannedFile:
     collection: str
     fingerprint: dict
     status: str  # new | changed | unchanged
-    kind: str = "text"  # "text" | "pdf" | "xlsx", from extract.kind_of
+    kind: str = "text"  # "text" | "pdf" | "xlsx" | "docx", from extract.kind_of
     chunks: list = field(default_factory=list)  # filled only for new / changed files
 
     @property
@@ -214,6 +214,11 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
         for path, rel in discover(source):
             key = f"{s_idx}:{rel}"
             kind = kind_of(path)
+            if kind == "docx" and path.name.startswith("~$"):
+                # Word's owner/lock file while a document is open: ~160 bytes, not a document. Without this it
+                # would raise a docx_corrupt warning on every ingest for as long as ASOH has the file open.
+                skipped.append((str(path), "Word lock file, not a document"))
+                continue
             try:
                 doc = read_document(path)
             except OSError as exc:
@@ -237,7 +242,9 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
                 "content_hash": doc.content_hash, "collection": collection,
                 "project": source.name, "path": str(path), "source": str(source.path),
             }
-            if kind != "text":
+            if kind in ("pdf", "xlsx"):
+                # Word is read by MemDex's own stdlib code, which the code hash already covers; stamping it with
+                # extractor_version() would label its chunks with the PyMuPDF version.
                 fp["extractor"] = extractor_version(kind)
             status = "unchanged" if _intact(stored.get(key), key, fp) else ("changed" if key in stored else "new")
             pf = PlannedFile(key, s_idx, source, path, rel, doc, collection, fp, status, kind)
@@ -246,6 +253,8 @@ def plan_ingest(cfg: Config, coll, embedder_id: str, full: bool = False) -> Inge
                     pf.chunks = chunk_pages(doc, title=rel, max_chars=cfg.max_chars)
                 elif kind == "xlsx":
                     pf.chunks = chunk_sheets(doc, title=rel, max_chars=cfg.max_chars)
+                elif kind == "docx":
+                    pf.chunks = chunk_word(doc, title=rel, max_chars=cfg.max_chars)
                 else:
                     pf.chunks = chunk_markdown(doc.text, title=rel, max_chars=cfg.max_chars)
                 if not pf.chunks:

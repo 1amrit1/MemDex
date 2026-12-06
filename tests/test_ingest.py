@@ -223,3 +223,93 @@ def test_a_second_run_leaves_the_workbook_unchanged_and_embeds_nothing(tmp_path,
     run_ingest(cfg, fake_embedder, client)
     again = run_ingest(cfg, fake_embedder, client)
     assert again.mode == "incremental" and again.files_unchanged == 3 and again.chunks_embedded == 0
+
+
+# ---- Word documents (M7 Word, P1-12) -------------------------------------------------------------------------------
+
+from docx_fixtures import CFB_MAGIC, NOT_A_ZIP as DOCX_NOT_A_ZIP, heading_styles, make_docx, p as para, styles_xml  # noqa: E402
+
+
+def _docx(*items, **kw):
+    body = "".join(para(t, s) for t, s in items)
+    return make_docx(body, styles_xml=styles_xml(heading_styles()), **kw)
+
+
+def _docx_setup(tmp_path, types="[md, docx]"):
+    cfg = _setup(tmp_path, types=types, with_pdfs=False)
+    (tmp_path / "docs" / "good.docx").write_bytes(_docx(("Plan", "Heading1"), ("The ferry leaves at nine.", None), ("Tides", "Heading2"), ("Flood at noon.", None)))
+    (tmp_path / "docs" / "broken.docx").write_bytes(DOCX_NOT_A_ZIP)
+    return cfg
+
+
+def test_docx_indexes_with_markdown_metadata_only_and_a_broken_one_warns(tmp_path, fake_embedder):
+    cfg = _docx_setup(tmp_path)
+    client = store.open_client(cfg.index_dir)
+    report = run_ingest(cfg, fake_embedder, client)
+    assert report.files == 2  # notes.md and good.docx
+    [w] = report.warnings
+    assert (w["rel_path"], w["code"], w["status"]) == ("broken.docx", "docx_corrupt", 422)
+    rows = _rows(client, "good.docx")
+    assert len(rows) == 2
+    for _, m in rows.values():
+        assert "page" not in m and "sheet" not in m and "extractor" not in m
+        assert m["heading_path"].startswith("good.docx > Plan")
+    assert sorted(m["heading_path"] for _, m in rows.values()) == ["good.docx > Plan", "good.docx > Plan > Tides"]
+
+
+def test_markdown_chunks_are_identical_with_and_without_docx_in_types(tmp_path, fake_embedder):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    plain = _setup(tmp_path / "a", types="[md, pdf, xlsx]", with_pdfs=False)
+    with_d = _setup(tmp_path / "b", types="[md, pdf, xlsx, docx]", with_pdfs=False)
+    ca, cb = store.open_client(plain.index_dir), store.open_client(with_d.index_dir)
+    run_ingest(plain, fake_embedder, ca)
+    run_ingest(with_d, fake_embedder, cb)
+
+    def strip(rows):
+        return {i: (d, {k: v for k, v in m.items() if k not in ("path", "source")}) for i, (d, m) in rows.items()}
+
+    assert strip(_rows(ca)) == strip(_rows(cb)) and len(_rows(ca)) > 0
+
+
+def test_an_unexpected_docx_extractor_error_becomes_a_500_warning(tmp_path, fake_embedder, monkeypatch):
+    from memdex import extract_docx
+
+    cfg = _docx_setup(tmp_path)
+
+    def explode(data, name):
+        raise RuntimeError("docx blew up")
+
+    monkeypatch.setattr(extract_docx, "extract_docx", explode)
+    report = run_ingest(cfg, fake_embedder, store.open_client(cfg.index_dir))
+    by_name = {w["rel_path"]: w for w in report.warnings}
+    assert set(by_name) == {"good.docx", "broken.docx"}
+    assert (by_name["good.docx"]["code"], by_name["good.docx"]["status"]) == ("docx_internal", 500)
+    assert "internal error (RuntimeError: docx blew up)" in by_name["good.docx"]["message"]
+    assert report.files == 1
+
+
+def test_a_second_docx_run_is_incremental_and_editing_re_embeds_only_that_file(tmp_path, fake_embedder):
+    cfg = _docx_setup(tmp_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, fake_embedder, client)
+    again = run_ingest(cfg, fake_embedder, client)
+    assert again.mode == "incremental" and again.files_unchanged == 2 and again.chunks_embedded == 0
+    (tmp_path / "docs" / "good.docx").write_bytes(_docx(("Plan", "Heading1"), ("The ferry leaves at ten.", None)))
+    edited = run_ingest(cfg, fake_embedder, client)
+    assert edited.mode == "incremental" and edited.files_unchanged == 1 and edited.chunks_embedded == 1
+
+
+def test_a_word_lock_file_is_skipped_without_a_warning(tmp_path, fake_embedder):
+    cfg = _docx_setup(tmp_path)
+    (tmp_path / "docs" / "~$good.docx").write_bytes(b"\x05Owner" + b" " * 150)
+    report = run_ingest(cfg, fake_embedder, store.open_client(cfg.index_dir))
+    assert [w["rel_path"] for w in report.warnings] == ["broken.docx"]
+    assert any(path.endswith("~$good.docx") and "Word lock file" in why for path, why in report.skipped)
+
+
+def test_a_docx_with_a_legacy_container_warns_docx_legacy(tmp_path, fake_embedder):
+    cfg = _docx_setup(tmp_path)
+    (tmp_path / "docs" / "old.docx").write_bytes(CFB_MAGIC + bytes(504) + "WordDocument".encode("utf-16-le"))
+    report = run_ingest(cfg, fake_embedder, store.open_client(cfg.index_dir))
+    assert {w["rel_path"]: w["code"] for w in report.warnings} == {"broken.docx": "docx_corrupt", "old.docx": "docx_legacy"}

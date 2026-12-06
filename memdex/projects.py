@@ -1,7 +1,7 @@
 """Projects = folders under data_dir/sources, created and filled through the web UI.
 
 The UI never edits anything outside data_dir/sources. Sub-folders are plain folders; nesting is allowed.
-md, txt, pdf and xlsx are accepted; Word needs an extractor that does not exist yet.
+md, txt, pdf, xlsx and docx are accepted.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,62}$")
 FILENAME = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,150}$")
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 OLD_EXCEL = {"xls": ".xls", "xlsm": "macro-enabled .xlsm", "xlsb": "binary .xlsb"}
+OLD_WORD = {"doc": "Word 97-2003 .doc", "docm": "macro-enabled .docm"}
 
 
 class ProjectError(ValueError):
@@ -55,10 +56,16 @@ def validate_filename(filename: str) -> str:
                 "Open it in Excel, use Save As > Excel Workbook (.xlsx), and add that.",
                 415, "unsupported_type",
             )
+        if ext in OLD_WORD:
+            raise ProjectError(
+                f"{name}: MemDex reads Word documents saved as .docx, not {OLD_WORD[ext]}. "
+                "Open it in Word, use Save As > Word Document (.docx), and add that.",
+                415, "unsupported_type",
+            )
         exts = ["." + t for t in PROJECT_TYPES]
         accepted = ", ".join(exts[:-1]) + f" and {exts[-1]}"
         raise ProjectError(
-            f"{name}: MemDex reads {accepted} files. Save it as PDF or plain text and add that. (Word support is planned.)",
+            f"{name}: MemDex reads {accepted} files. Save it as PDF, Word (.docx) or plain text and add that.",
             415, "unsupported_type",
         )
     return name
@@ -107,7 +114,7 @@ def save_upload(cfg: Config, project: str, folder: str, filename: str, data: byt
     rel_folder = validate_folder(folder)
     name = validate_filename(filename)
     kind = kind_of(name)
-    if kind == "text" and len(data) > MAX_UPLOAD_BYTES:  # a PDF and a workbook have limits of their own
+    if kind == "text" and len(data) > MAX_UPLOAD_BYTES:  # a PDF, a workbook and a Word document have limits of their own
         raise ProjectError(f"{name} is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB", 413, "too_large")
     if not data.strip():
         raise ProjectError(f"{name} is empty")
@@ -117,6 +124,10 @@ def save_upload(cfg: Config, project: str, folder: str, filename: str, data: byt
         try:
             if kind == "pdf":
                 warnings = list(extract_pdf(data, name).warnings)
+            elif kind == "docx":
+                from memdex.extract_docx import extract_docx  # lazy, like the workbook reader below
+
+                warnings = list(extract_docx(data, name).warnings)
             else:
                 from memdex.extract_xlsx import extract_xlsx  # lazy: keeps openpyxl out of every import of this module
 

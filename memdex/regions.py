@@ -16,7 +16,8 @@ the index was built, so every read compares `content_hash` and says so when they
 
 For a PDF "the file on disk" means the text `memdex.extract.read_document` extracts from it NOW, which is the
 same function ingest used, so line numbers and the hash line up. A PDF has no Markdown headings: its
-sections are pages, named `page N of M`.
+sections are pages, named `page N of M`. A Word document's sections are its Word headings, cited like
+Markdown, and its line numbers are those of the extracted text.
 """
 
 from __future__ import annotations

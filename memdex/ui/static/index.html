@@ -89,11 +89,11 @@ code{font-size:12.5px}
   <div class="card">
     <h2>3 · Files</h2>
     <div class="row">
-      <input type="file" id="u-files" multiple accept=".md,.txt,.pdf,.xlsx,.MD,.TXT,.PDF,.XLSX">
+      <input type="file" id="u-files" multiple accept=".md,.txt,.pdf,.xlsx,.docx,.MD,.TXT,.PDF,.XLSX,.DOCX">
       <label class="chk"><input type="checkbox" id="u-reindex" checked> re-index after upload</label>
       <button class="pri" id="u-go">Upload</button>
     </div>
-    <div class="small">Accepted: <b>.md</b> and <b>.txt</b> (max 10 MB each) and <b>.pdf</b> (max 50 MB and 500 pages; it needs a text layer, there is no OCR) and <b>.xlsx</b> (max 20 MB; saved formula results only, hidden sheets skipped). Word support is planned. Re-index updates only the files that changed.</div>
+    <div class="small">Accepted: <b>.md</b> and <b>.txt</b> (max 10 MB each) and <b>.pdf</b> (max 50 MB and 500 pages; it needs a text layer, there is no OCR) and <b>.xlsx</b> (max 20 MB; saved formula results only, hidden sheets skipped) and <b>.docx</b> (max 50 MB; Word headings become sections; comments, headers and footers are not indexed). Re-index updates only the files that changed.</div>
     <div id="u-msg" class="msg"></div>
     <div id="u-results"></div>
   </div>
@@ -270,7 +270,7 @@ $("u-mkfolder").onclick = async () => {
 $("u-go").onclick = async () => {
   const project = $("u-project").value, files = $("u-files").files;
   if (!project) { $("u-msg").textContent = "pick or create a project first"; $("u-msg").className = "msg bad"; return; }
-  if (!files.length) { $("u-msg").textContent = "choose at least one .md, .txt, .pdf or .xlsx file"; $("u-msg").className = "msg bad"; return; }
+  if (!files.length) { $("u-msg").textContent = "choose at least one .md, .txt, .pdf, .xlsx or .docx file"; $("u-msg").className = "msg bad"; return; }
   const fd = new FormData(); fd.append("project", project); fd.append("folder", $("u-folder").value); fd.append("reindex", $("u-reindex").checked ? "true" : "false");
   [...files].forEach((f) => fd.append("files", f, f.name));
   $("u-msg").textContent = "uploading…"; $("u-msg").className = "msg"; $("u-go").disabled = true;

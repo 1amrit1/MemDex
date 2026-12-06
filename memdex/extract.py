@@ -1,5 +1,6 @@
 """Read a file into text MemDex can chunk: plain text as-is, a PDF through PyMuPDF, a workbook through
-`memdex/extract_xlsx.py` (which shares this module's types and error classes).
+`memdex/extract_xlsx.py` (which shares this module's types and error classes), a Word .docx through
+`memdex/extract_docx.py` (standard library only).
 
 This is the only module that imports PyMuPDF, and it does so lazily, so every other module (and every
 test that never opens a PDF) imports fine on a machine where PyMuPDF is missing. `pdf_available()` is the
@@ -53,13 +54,15 @@ pdf_internal_message = internal_message  # the name the PDF code and its tests a
 
 
 def kind_of(path: "str | Path") -> str:
-    """Which reader a file needs, by lower-cased suffix: "pdf" | "xlsx" | "text". The one dispatch every
+    """Which reader a file needs, by lower-cased suffix: "pdf" | "xlsx" | "docx" | "text". The one dispatch every
     caller shares, so ingest, upload and `show` cannot disagree about what counts as a binary type."""
     suffix = Path(path).suffix.lower()
     if suffix == ".pdf":
         return "pdf"
     if suffix == ".xlsx":
         return "xlsx"
+    if suffix == ".docx":
+        return "docx"
     return "text"
 
 
@@ -106,6 +109,15 @@ class Sheet:
 
 
 @dataclass(frozen=True)
+class WordBlock:
+    kind: str  # "heading" | "para" | "table"
+    level: int  # heading level 1-9; 0 for anything else
+    title: str  # the heading's text; "" for anything else
+    start_line: int  # 1-based, inclusive, on the extracted text's `splitlines`
+    end_line: int
+
+
+@dataclass(frozen=True)
 class Document:
     text: str
     pages: tuple[Page, ...] = ()  # empty for plain text
@@ -114,6 +126,7 @@ class Document:
     warnings: tuple[dict, ...] = field(default_factory=tuple)  # [{code, status, message}], file still indexed
     sheets: tuple[Sheet, ...] = ()  # empty unless a workbook
     sheet_count: int = 0  # sheets in the workbook, 0 for anything else
+    blocks: tuple[WordBlock, ...] = ()  # empty unless a Word document
 
     @property
     def is_pdf(self) -> bool:
@@ -363,7 +376,7 @@ def _garbled(name: str) -> ExtractError:
 
 
 def read_document(path: Path) -> Document:
-    """Plain text (md, txt), a PDF or an .xlsx workbook, by extension. Raises OSError, ExtractError or ExtractorMissing."""
+    """Plain text (md, txt), a PDF, an .xlsx workbook or a .docx document, by extension. Raises OSError, ExtractError or ExtractorMissing."""
     path = Path(path)
     kind = kind_of(path)
     if kind == "pdf":
@@ -372,4 +385,8 @@ def read_document(path: Path) -> Document:
         from memdex.extract_xlsx import extract_xlsx  # lazy: the module imports this one
 
         return extract_xlsx(path, path.name)
+    if kind == "docx":
+        from memdex.extract_docx import extract_docx  # lazy: the module imports this one
+
+        return extract_docx(path, path.name)
     return Document(text=path.read_text(encoding="utf-8-sig", errors="replace"))

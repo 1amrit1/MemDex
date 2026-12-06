@@ -304,3 +304,59 @@ def test_xlsx_now_encrypted_or_openpyxl_missing_is_a_region_error(tmp_path, fake
     with pytest.raises(RegionError) as err:
         show(coll, "book.xlsx", heading="sheet 2 of 2")
     assert "book.xlsx is password-protected" in str(err.value)
+
+
+# ---- Word documents (M7 Word, P1-12) -------------------------------------------------------------------------------
+
+from docx_fixtures import CFB_ENCRYPTED, heading_styles, make_docx, p, styles_xml  # noqa: E402
+
+
+def _docx_bytes(ferrari="Ferrari"):
+    body = (p("Drawing Room", "Heading1") + p("an interview") + p("SILENT B-ROLL", "Heading1") + p(f"a {ferrari} in a camel coat")
+            + p("Sub part", "Heading2") + p("deeper text"))
+    return make_docx(body, styles_xml=styles_xml(heading_styles()))
+
+
+def _docx_index(tmp_path, emb):
+    docs = tmp_path / "docs"
+    docs.mkdir(exist_ok=True)
+    doc = docs / "prompts.docx"
+    doc.write_bytes(_docx_bytes())
+    cfg_path = tmp_path / "memdex.yaml"
+    cfg_path.write_text(
+        "index_dir: .index\nmodel_dir: models\ndata_dir: data\nsources:\n  - path: docs\n    name: d\n    types: [docx]\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    client = store.open_client(cfg.index_dir)
+    run_ingest(cfg, emb, client)
+    return store.get_collection(client), doc
+
+
+def test_docx_outline_lists_the_word_sections_in_order(tmp_path, fake_embedder):
+    coll, _ = _docx_index(tmp_path, fake_embedder)
+    assert [s.title for s in outline(coll, "prompts.docx")] == ["Drawing Room", "SILENT B-ROLL", "Sub part"]
+
+
+def test_docx_show_by_heading_returns_that_section_from_disk(tmp_path, fake_embedder):
+    coll, _ = _docx_index(tmp_path, fake_embedder)
+    region = show(coll, "prompts.docx", heading="SILENT B-ROLL")
+    assert "Ferrari" in region.text and "an interview" not in region.text and region.stale is False
+
+
+def test_docx_show_is_stale_after_the_file_is_replaced(tmp_path, fake_embedder):
+    coll, doc = _docx_index(tmp_path, fake_embedder)
+    doc.write_bytes(_docx_bytes("Lamborghini"))
+    assert show(coll, "prompts.docx", heading="SILENT B-ROLL").stale is True
+
+
+def test_docx_that_is_now_damaged_raises_region_error_422_with_the_message(tmp_path, fake_embedder):
+    coll, doc = _docx_index(tmp_path, fake_embedder)
+    doc.write_bytes(b"not a zip at all")
+    with pytest.raises(RegionError) as err:
+        show(coll, "prompts.docx", heading="SILENT B-ROLL")
+    assert err.value.status == 422 and "prompts.docx is damaged or is not a real Word .docx document" in str(err.value)
+    doc.write_bytes(CFB_ENCRYPTED)
+    with pytest.raises(RegionError) as err:
+        show(coll, "prompts.docx", heading="SILENT B-ROLL")
+    assert "prompts.docx is password-protected" in str(err.value)

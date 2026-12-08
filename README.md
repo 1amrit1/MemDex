@@ -153,10 +153,10 @@ Add `xlsx` to a source's `types` (projects created in the UI accept `.xlsx` alre
 | Hidden and very-hidden sheets | Skipped, with a warning naming them (so MemDex does not surface what the author hid); chart sheets and empty sheets are skipped silently |
 | Formulas | The **saved result** is indexed, never the formula. Formula cells with no saved result (a file written by a program, never saved in Excel) are counted in a warning; a workbook with only those is refused (422) |
 | Password-protected, damaged, not really `.xlsx`, or no cell text | Refused (upload: HTTP 422; folder ingest: skipped with a warning) |
-| Over 20 MB, over 200 MB unpacked, or over 100,000 rows or 1,000,000 characters of written row text (about 1,500 search results, measured on a narrow and a wide workbook: 1,566 and 1,535 chunks) | Refused (upload: HTTP 413) |
+| Over 20 MB, over 200 MB unpacked, or over 100,000 rows or 1,000,000 characters of written row text (about 1,500 search results for ordinary sheets: 1,503 to 1,681 chunks measured across five row shapes; up to about 2,800 when every row fills about half a chunk, which is arithmetic from the cap, not a measurement) | Refused (upload: HTTP 413) |
 | Sheet or structure protection (no password to open) | Indexed normally |
 
-**Known limit: short table rows can rank low.** A short row (a contact line, say) can rank far down among a large prose corpus, because the embedding model handles tabular text poorly. Measured on this corpus (about 5,700 chunks): a plumber's contact row ranked 41st even as a one-row chunk, and smaller chunk budgets (700 down to 200 characters) did not bring it into the top 5, so MemDex keeps the row format and the chunk size as they are (ASOH, G-020). The paired row format ranked better than plain rows (88 against 329). Trying a different embedding model is the deferred M2b question. A dense numeric chunk can also exceed the model's 256-token window: on a 99,000-row numeric workbook, 4,926 of 4,926 chunks were truncated (run r1, R4), so the tail of such a chunk is not searchable.
+**Short table rows can currently rank low.** A short row (a contact line, say) can rank far down among a large prose corpus, because the embedding model handles tabular text poorly. Measured on this corpus (about 5,700 chunks): a plumber's contact row ranked 41st even as a one-row chunk, and smaller chunk budgets (700 down to 200 characters) did not bring it into the top 5. The paired row format ranked better than plain rows (88 against 329). Finding a table row is a requirement, not an accepted limit; how to fix it has not been chosen yet. A dense numeric chunk can also exceed the model's 256-token window: ingesting two just-under-cap numeric workbooks and a small control (3,279 chunks), 1,589 of those chunks (48 %) were truncated, so the tail of such a chunk is not searchable.
 
 Not read: images, shapes, charts, comments, data-validation lists, defined names, and hidden rows or columns (those ARE indexed). A merged cell is read once, at its top-left cell. Number formats are not applied (a cell showing `25%` is indexed as `0.25`). A workbook's cells are never read as a document date or a `SUPERSEDED` marker. If openpyxl is missing, ingest fails before the old index is touched (`pip install -r requirements.txt`).
 
@@ -176,6 +176,8 @@ A Word hit is cited like a Markdown hit: `notes.docx > Heading 1 > Heading 2`, w
 | Password-protected, damaged, a Word 97-2003 file renamed `.docx`, or no text | Refused (upload: HTTP 422; folder ingest: skipped with a warning); a document of only images is refused too, since there is no OCR |
 | Over 50 MB, or over 800,000 characters of text | Refused (upload: HTTP 413) |
 | Word's `~$name.docx` lock file | Skipped by ingest, with no warning |
+
+**Known limit of the embedding model.** The question "what does Vivienne answer when asked for her advice to young women" does not bring the `.docx`'s own answer chunk into the top 5 (it ranks 10th and 11th), although the same answer reaches the top 5 through the Cheat Sheet PDF. The file is read exactly as a `.md` copy of it would be.
 
 `docx` is not switched on in any config by default: enable it, exclude the documents you do not want indexed (for example a folder of resumes), then run `memdex eval` to check retrieval before relying on it.
 
@@ -198,7 +200,7 @@ MemDex widens Chroma's search to `ef_search 1000` (Chroma's default, 100, missed
 ## Tests
 
 ```powershell
-pytest     # 503 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs, workbooks and Word documents are built in the tests)
+pytest     # 509 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs, workbooks and Word documents are built in the tests)
 ```
 
 ## Licence

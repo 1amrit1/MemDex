@@ -369,7 +369,7 @@ def test_a_cell_starting_with_a_hash_is_text_not_a_heading():
 
 def test_t13_the_character_cap_counts_the_written_row_lines_not_bare_cells(monkeypatch):
     """F2 (ASOH, G-020 item 1): the cap counts the `row 12 | Item: Rent | Jan: 1200` lines handed to the chunker,
-    so the row prefix and the header labels count. Bare cell text here is 6 + 4*20 = 86 chars, under a cap of 150;
+    so the row prefix and the header labels count. Bare cell text here is 10 + 20*7 + 30 = 180 chars, under a cap of 300;
     the written lines are well over it."""
     rows = [["item", "amount"]] + [[f"name{i:03d}", i] for i in range(20)]
     data = workbook([("S", rows)])

@@ -198,7 +198,7 @@ def extract_xlsx(data: "bytes | Path", name: str) -> Document:
     too_much = ExtractError(
         "xlsx_too_much_text", 413,
         f"{name} holds more than MemDex indexes from one workbook (the limit is {MAX_XLSX_ROWS:,} rows or "
-        f"{MAX_XLSX_CHARS:,} characters of row text, about 1,500 search results, measured). Split it into smaller "
+        f"{MAX_XLSX_CHARS:,} characters of row text, about 1,500 search results). Split it into smaller "
         "workbooks, or delete the sheets you do not need, and add those.",
     )
 

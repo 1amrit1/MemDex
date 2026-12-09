@@ -182,6 +182,26 @@ def run_eval(questions: list[Question], search_fn: SearchFn, k: int, source: str
     return result
 
 
+TIE_TOLERANCE = 1e-6  # float32 resolution; chosen by the F8 fix (ASOH's 165/165 check must not fail on a coin-flip tie)
+
+
+def _only_boundary_tie(er: dict, ar: dict) -> bool:
+    """True when the top-k id sets differ only by ids whose scores sit within TIE_TOLERANCE of the k-th exact score.
+
+    Two chunks with equal scores (duplicate text) can swap places at slot k and k+1 in either search; counting
+    that as a DIFF would fail the agreement check for no search fault. Counted as order-only instead (F8).
+    """
+    if not er["scores"]:
+        return False
+    kth = min(er["scores"])
+    e, a = er["ids"], ar["ids"]
+    exact_score = dict(zip(e, er["scores"]))
+    approx_score = dict(zip(a, ar["scores"]))
+    missing = [exact_score[i] for i in e if i not in set(a)]
+    extra = [approx_score[i] for i in a if i not in set(e)]
+    return all(abs(sc - kth) <= TIE_TOLERANCE for sc in missing + extra)
+
+
 def agreement(exact: EvalResult, approx: EvalResult) -> dict:
     """Where the HNSW search and the exact search disagree, question by question.
 
@@ -196,6 +216,9 @@ def agreement(exact: EvalResult, approx: EvalResult) -> dict:
         found = len(set(e) & set(a))
         slots += len(e)
         agree += found
+        if er["rank"] == ar["rank"] and set(e) != set(a) and _only_boundary_tie(er, ar):
+            order_only += 1  # F8: a swap at the k-th slot between equal scores is not a search fault
+            continue
         if er["rank"] != ar["rank"] or set(e) != set(a):
             differ.append(n)
             ar_score = dict(zip(a, ar["scores"]))
@@ -270,11 +293,31 @@ def run_paired_eval(questions: list[Question], k: int, embedder, coll, source: s
     return result
 
 
+def validate_baseline(base: object, path: str) -> dict:
+    """Check that `base` is shaped like a result saved by `memdex eval`; raise EvalError naming the file and what is missing."""
+    hint = "pass a data\\eval\\last_result*.json file written by memdex eval"
+    if not isinstance(base, dict):
+        raise EvalError(f"{path} is not a result saved by memdex eval (the top level is not an object) - {hint}")
+    missing = []
+    if not isinstance(base.get("k"), int) or isinstance(base.get("k"), bool):
+        missing.append("k")
+    for key in ("hits", "mrr"):
+        if not isinstance(base.get(key), (int, float)) or isinstance(base.get(key), bool):
+            missing.append(key)
+    rows = base.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("q"), str) for r in rows):
+        missing.append("rows (a list of questions, each with a q)")
+    if missing:
+        raise EvalError(f"{path} is not a result saved by memdex eval (missing or wrong: {', '.join(missing)}) - {hint}")
+    return base
+
+
 def compare_to_baseline(result: dict, baseline: dict, baseline_path: str) -> dict:
     """BELOW / HELD / ABOVE on recall (hits), with every rank change; NOT COMPARABLE when the question set or k differs.
 
     Works on dicts so it reads saved files. A baseline counts as exact when it says so (`judged_on`) or came
-    from the exact-raw scripts (`source`); an older file's score is the search's own, and the caller says so.
+    from the exact-raw scripts (`source`). An older file's score is the search's own, so it is judged
+    NOT COMPARABLE ("search-scored baseline", ASOH G-023); its rank changes are still listed.
     """
     exact_base = baseline.get("judged_on") == "exact" or baseline.get("source") == "exact-raw"
     out = {
@@ -292,11 +335,17 @@ def compare_to_baseline(result: dict, baseline: dict, baseline_path: str) -> dic
         out.update(verdict="NOT COMPARABLE", added=len(set(now_q) - set(base_rows)), removed=len(set(base_rows) - set(now_q)))
         if baseline.get("k") != result.get("k"):
             out["k_differs"] = [baseline.get("k"), result.get("k")]
+        if not exact_base:
+            out["reason"] = "search-scored baseline"
         return out
     for n, r in enumerate(result["rows"], 1):
         before = base_rows[r["q"]].get("rank")
         if before != r["rank"]:
             out["changes"].append({"n": n, "q": r["q"], "rank_before": before, "rank_now": r["rank"]})
+    if not exact_base:
+        out["verdict"] = "NOT COMPARABLE"
+        out["reason"] = "search-scored baseline"
+        return out
     b, h = baseline.get("hits", 0), result.get("hits", 0)
     out["verdict"] = "BELOW" if h < b else "ABOVE" if h > b else "HELD"
     return out

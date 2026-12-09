@@ -15,6 +15,7 @@ dependencies = [
     "pymupdf==1.28.2",  # pinned: `show` line numbers depend on its text extraction; AGPL-3.0, see README
     "openpyxl==3.1.5",  # pinned: chunk text and `show` line numbers depend on what it returns; MIT
     "et-xmlfile==2.0.0",  # openpyxl's one dependency, pinned for a reproducible install; MIT
+    "numpy==2.4.6",  # memdex/exact.py imports it directly (exact top-k eval); chromadb already installs it, pinned to match; BSD-3
     "pyyaml>=6.0",
     "typer>=0.12",
 ]

@@ -438,7 +438,7 @@ def eval(
 ) -> None:
     """Run the retrieval eval set: exact recall@k and MRR (the judged score) beside the search's own (offline)."""
     block_network()
-    from memdex.eval import EvalError, compare_to_baseline, load_questions, run_paired_eval, save_result
+    from memdex.eval import EvalError, compare_to_baseline, load_questions, run_paired_eval, save_result, validate_baseline
     from memdex.querylog import log_query
 
     cfg = _config(config)
@@ -451,11 +451,12 @@ def eval(
     base = None
     if baseline is not None:  # read before the run, so a typo costs nothing
         try:
-            base = json.loads(Path(baseline).read_text(encoding="utf-8"))
-            if not isinstance(base, dict):
-                raise ValueError("not a saved eval result")
+            base = validate_baseline(json.loads(Path(baseline).read_text(encoding="utf-8")), str(baseline))
+        except EvalError as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(2)
         except (OSError, ValueError) as exc:
-            typer.secho(f"cannot read baseline {baseline}: {exc}", fg="red", err=True)
+            typer.secho(f"cannot read baseline {baseline}: {exc} - pass a data\\eval\\last_result*.json file written by memdex eval", fg="red", err=True)
             raise typer.Exit(2)
 
     emb, coll = _open(cfg)
@@ -486,18 +487,25 @@ def eval(
     typer.echo(f"recall@{k} search:{'':<7}{hn.recall:.0%} ({hn.hits}/{hn.n})   MRR {hn.mrr:.4f}   (HNSW, ef_search {info['ef_search']})")
     typer.echo(f"agreement: {ag['slots_agree']}/{ag['slots']} top-{k} slots · questions that differ: {differ}")
     typer.echo(f"exact:     {info['vectors']} vectors · load {info['exact_load_s']:.2f} s · search {info['exact_search_s']:.2f} s")
+    saved_path = save_result(cfg, result)  # saved first, so a bad comparison cannot lose this run
     if base is not None:
         cmp = compare_to_baseline(result.as_dict(), base, str(baseline))
         result.baseline = cmp
-        tag = "(exact)" if cmp["exact"] else "(written before exact eval: its score is the search's; P1-04 exact-verified B0 and the three earlier results)"
+        saved_path = save_result(cfg, result)  # again, now carrying the comparison
         if cmp["verdict"] == "NOT COMPARABLE":
-            why = f"k {cmp['k_differs'][0]} vs {cmp['k_differs'][1]}" if "k_differs" in cmp else f"{cmp['added']} question(s) added, {cmp['removed']} removed"
+            if "reason" in cmp:
+                why = f"{cmp['reason']}: its score is the search's, not exact"
+            elif "k_differs" in cmp:
+                why = f"k {cmp['k_differs'][0]} vs {cmp['k_differs'][1]}"
+            else:
+                why = f"{cmp['added']} question(s) added, {cmp['removed']} removed"
             typer.echo(f"baseline:  {baseline} - NOT COMPARABLE ({why})")
         else:
-            typer.echo(f"baseline:  {baseline} - {cmp['hits']}/{result.n}, MRR {cmp['mrr']:.4f} {tag}  ->  now {result.hits}/{result.n}, MRR {result.mrr:.4f}: {cmp['verdict']}")
+            typer.echo(f"baseline:  {baseline} - {cmp['hits']}/{result.n}, MRR {cmp['mrr']:.4f} (exact)  ->  now {result.hits}/{result.n}, MRR {result.mrr:.4f}: {cmp['verdict']}")
+        if "added" not in cmp:  # the question set and k matched, so every rank change is meaningful
             changes = ", ".join(f"#{c['n']} rank {c['rank_before'] or '-'} -> {c['rank_now'] or '-'}" for c in cmp["changes"]) or "none"
             typer.echo(f"           rank changes: {changes}")
-    typer.echo(f"saved: {save_result(cfg, result)}")
+    typer.echo(f"saved: {saved_path}")
 
 
 @app.command()

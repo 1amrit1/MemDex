@@ -101,7 +101,59 @@ def test_cli_eval_baseline_verdict(cfg_path, tmp_path):
     old = {k: v for k, v in first.items() if k not in ("schema", "judged_on")}
     f3 = tmp_path / "old.json"
     f3.write_text(json.dumps(old), encoding="utf-8")
-    assert "written before exact eval" in _run(cfg_path, ["eval", "--baseline", str(f3)]).stdout.decode("utf-8")
+    p3 = _run(cfg_path, ["eval", "--baseline", str(f3)])
+    out3 = p3.stdout.decode("utf-8")
+    assert "NOT COMPARABLE (search-scored baseline" in out3 and "rank changes:" in out3
+    assert "P1-0" not in out3 and "exact-verified" not in out3 and p3.returncode == 0
 
     p = _run(cfg_path, ["eval", "--baseline", str(tmp_path / "missing.json")])
     assert p.returncode == 2
+
+
+def test_cli_eval_baseline_not_comparable_for_other_questions_or_k(cfg_path, tmp_path):
+    assert _run(cfg_path, ["eval"]).returncode == 0
+    first = _saved(cfg_path)
+    renamed = {**first, "rows": [{**first["rows"][0], "q": "a question that is no longer asked"}] + first["rows"][1:]}
+    f1 = tmp_path / "renamed.json"
+    f1.write_text(json.dumps(renamed), encoding="utf-8")
+    out = _run(cfg_path, ["eval", "--baseline", str(f1)]).stdout.decode("utf-8")
+    assert "NOT COMPARABLE (1 question(s) added, 1 removed)" in out
+    f2 = tmp_path / "k.json"
+    f2.write_text(json.dumps({**first, "k": 7}), encoding="utf-8")
+    out = _run(cfg_path, ["eval", "--baseline", str(f2)]).stdout.decode("utf-8")
+    assert "NOT COMPARABLE (k 7 vs 3)" in out
+
+
+def test_cli_eval_baseline_bad_shape_exits_2_before_the_run(cfg_path, tmp_path):
+    for name, body, word in (("nomrr.json", {"k": 3, "hits": 1, "rows": []}, "mrr"), ("nulrows.json", {"k": 3, "hits": 1, "mrr": 0.5, "rows": None}, "rows"),
+                             ("noq.json", {"k": 3, "hits": 1, "mrr": 0.5, "rows": [{"rank": 1}]}, "rows")):
+        f = tmp_path / name
+        f.write_text(json.dumps(body), encoding="utf-8")
+        p = _run(cfg_path, ["eval", "--baseline", str(f)])
+        err = p.stderr.decode("utf-8")
+        assert p.returncode == 2 and name in err and word in err and "last_result" in err and "Traceback" not in err
+    p = _run(cfg_path, ["eval", "--baseline", str(tmp_path / "missing.json")])
+    assert p.returncode == 2 and "last_result" in p.stderr.decode("utf-8")
+
+
+def test_cli_eval_saves_the_run_before_comparing(cfg_path, tmp_path):
+    assert _run(cfg_path, ["eval"]).returncode == 0
+    first = _saved(cfg_path)
+    (cfg_path.parent / "data" / "eval" / "last_result.json").unlink()
+    f = tmp_path / "b.json"
+    f.write_text(json.dumps({**first, "mrr": None}), encoding="utf-8")  # rejected at read time, run never starts
+    assert _run(cfg_path, ["eval", "--baseline", str(f)]).returncode == 2
+    f.write_text(json.dumps(first), encoding="utf-8")
+    assert _run(cfg_path, ["eval", "--baseline", str(f)]).returncode == 0
+    assert _saved(cfg_path)["baseline"]["verdict"] == "HELD"
+
+
+def test_readme_does_not_promise_no_diff():
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert "there should be none" not in text and "ingest --full" in text
+
+
+def test_numpy_is_declared_where_it_is_imported():
+    root = Path(__file__).resolve().parent.parent
+    assert "numpy==2.4.6" in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "numpy==2.4.6" in (root / "requirements.txt").read_text(encoding="utf-8")

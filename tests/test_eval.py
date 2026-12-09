@@ -140,10 +140,10 @@ def test_compare_to_baseline():
         ranks = ranks or [1 if i < hits else None for i in range(len(qs))]
         return {"k": k, "n": len(qs), "hits": hits, "mrr": 0.5, "rows": [{"q": q, "rank": r} for q, r in zip(qs, ranks)], **extra}
 
-    base = res(2)
+    base = res(2, judged_on="exact")
     now = res(2)
     v = compare_to_baseline(now, base, "b.json")
-    assert v["verdict"] == "HELD" and v["exact"] is False and v["changes"] == []
+    assert v["verdict"] == "HELD" and v["exact"] is True and v["changes"] == []
     v = compare_to_baseline(res(1, ranks=[1, None, None]), base, "b.json")
     assert v["verdict"] == "BELOW" and v["changes"] == [{"n": 2, "q": "b", "rank_before": 1, "rank_now": None}]
     assert compare_to_baseline(res(3), base, "b.json")["verdict"] == "ABOVE"
@@ -152,3 +152,34 @@ def test_compare_to_baseline():
     assert compare_to_baseline(now, res(2, judged_on="exact"), "b.json")["exact"] is True
     assert compare_to_baseline(now, res(2, source="exact-raw"), "b.json")["exact"] is True
     assert compare_to_baseline(now, res(2, source="questions.yaml"), "b.json")["exact"] is False
+
+
+def test_search_scored_baseline_is_not_comparable_but_lists_rank_changes():
+    rows = lambda ranks: [{"q": q, "rank": r} for q, r in zip("abc", ranks)]
+    base = {"k": 5, "hits": 2, "mrr": 0.5, "rows": rows([1, 2, None])}  # no judged_on: written before exact scoring
+    now = {"k": 5, "hits": 3, "mrr": 0.6, "rows": rows([1, 1, 3])}
+    v = compare_to_baseline(now, base, "old.json")
+    assert v["verdict"] == "NOT COMPARABLE" and v["reason"] == "search-scored baseline"
+    assert [c["n"] for c in v["changes"]] == [2, 3]
+
+
+def test_validate_baseline_names_the_file_and_what_is_missing():
+    from memdex.eval import EvalError, validate_baseline
+
+    good = {"k": 5, "hits": 1, "mrr": 0.5, "rows": [{"q": "a", "rank": 1}]}
+    assert validate_baseline(good, "g.json") is good
+    for bad, word in (([], "object"), ({**good, "mrr": None}, "mrr"), ({**good, "rows": None}, "rows"),
+                      ({**good, "rows": [{"rank": 1}]}, "rows"), ({k: v for k, v in good.items() if k != "k"}, "k")):
+        with pytest.raises(EvalError) as ei:
+            validate_baseline(bad, "bad.json")
+        assert "bad.json" in str(ei.value) and word in str(ei.value) and "last_result" in str(ei.value)
+
+
+def test_agreement_treats_a_swap_at_the_kth_score_as_order_only():
+    qs = [Question("q", (Expectation("e.md"),))]
+    ex = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("b.md", .5)), 3)
+    ap = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("c.md", .5 - 1e-8)), 3)  # b and c tie at the k-th score
+    ag = agreement(ex, ap)
+    assert ag["questions_differ"] == [] and ag["order_only"] == 1
+    far = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("c.md", .4)), 3)  # a real miss still flags
+    assert agreement(ex, far)["questions_differ"] == [1]

@@ -148,6 +148,67 @@ def test_cli_eval_saves_the_run_before_comparing(cfg_path, tmp_path):
     assert _saved(cfg_path)["baseline"]["verdict"] == "HELD"
 
 
+def _fake_paired(monkeypatch, tmp_path):
+    """In-process `memdex eval` with a stubbed run (no index, no model): exact and search disagree on question 1."""
+    from memdex import cli, eval as ev
+
+    def rows(ids, rank, last=.7):
+        return [{"q": "q1", "collection": None, "project": None, "expect": ["e.md"], "hit": True, "rank": rank,
+                 "top": [], "note": "", "ids": ids, "scores": [.9, .8, last]}]
+
+    def fake_run(questions, k, emb, coll, source="", on_search=None):
+        res = ev.EvalResult(k=3, rows=rows(["a", "b", "c"], 1), source=source)
+        res.hnsw = ev.EvalResult(k=3, rows=rows(["a", "b", "z"], 1, last=.2), source=source)  # .2 is no tie with c at .7
+        res.agreement = ev.agreement(res, res.hnsw)
+        res.search_info = {"ef_search": 1000, "wanted_ef_search": 1000, "vectors": 3, "exact_load_s": 0.0, "exact_search_s": 0.0}
+        return res
+
+    monkeypatch.setattr(cli, "block_network", lambda: None)
+    monkeypatch.setattr(cli, "_open", lambda cfg: (None, None))
+    monkeypatch.setattr(ev, "run_paired_eval", fake_run)
+    return cli, ev
+
+
+def test_cli_eval_prints_the_diff_line(cfg_path, tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    cli, _ = _fake_paired(monkeypatch, tmp_path)
+    r = CliRunner().invoke(cli.app, ["eval", "--config", str(cfg_path)])
+    assert r.exit_code == 0, r.output
+    assert "DIFF #1  exact rank 1 · search rank 1 · search found 2/3 of the exact top 3 · missing c (0.700)" in r.output
+    assert "agreement: 2/3 top-3 slots · questions that differ: #1" in r.output
+
+
+def test_cli_eval_saves_the_run_before_the_comparison_runs(cfg_path, tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    cli, ev = _fake_paired(monkeypatch, tmp_path)
+    out = cfg_path.parent / "data" / "eval" / "last_result.json"
+    assert not out.exists()
+
+    def boom(*a, **kw):
+        raise RuntimeError("comparison failed")
+
+    monkeypatch.setattr(ev, "compare_to_baseline", boom)
+    base = tmp_path / "b.json"
+    base.write_text(json.dumps({"k": 3, "hits": 1, "mrr": 1.0, "rows": [{"q": "q1", "rank": 1}]}), encoding="utf-8")
+    r = CliRunner().invoke(cli.app, ["eval", "--baseline", str(base), "--config", str(cfg_path)])
+    assert r.exit_code != 0 and isinstance(r.exception, RuntimeError)
+    saved = json.loads(out.read_text(encoding="utf-8"))  # ASOH's rule: a bad comparison must not lose the run
+    assert saved["hits"] == 1 and "baseline" not in saved
+
+
+def test_cli_eval_not_comparable_prints_every_reason(cfg_path, tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    cli, _ = _fake_paired(monkeypatch, tmp_path)
+    base = tmp_path / "old.json"  # no judged_on (search-scored), k 5 not 3, and a different question
+    base.write_text(json.dumps({"k": 5, "hits": 1, "mrr": 1.0, "rows": [{"q": "other", "rank": 1}]}), encoding="utf-8")
+    r = CliRunner().invoke(cli.app, ["eval", "--baseline", str(base), "--config", str(cfg_path)])
+    assert r.exit_code == 0, r.output
+    assert "search-scored baseline: its score is the search's, not exact; k 5 vs 3; 1 question(s) added, 1 removed" in r.output
+
+
 def test_readme_does_not_promise_no_diff():
     text = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     assert "there should be none" not in text and "ingest --full" in text
@@ -157,3 +218,10 @@ def test_numpy_is_declared_where_it_is_imported():
     root = Path(__file__).resolve().parent.parent
     assert "numpy==2.4.6" in (root / "pyproject.toml").read_text(encoding="utf-8")
     assert "numpy==2.4.6" in (root / "requirements.txt").read_text(encoding="utf-8")
+
+
+def test_readme_lists_every_not_comparable_case():
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    line = next(ln for ln in text.splitlines() if ln.startswith("`--baseline FILE`"))
+    assert "before exact scoring" in line and "different question set" in line and "marked as such" not in line
+    assert "baseline.json" not in text and "last_result_" in text

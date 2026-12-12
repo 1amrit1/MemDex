@@ -493,12 +493,14 @@ def eval(
         result.baseline = cmp
         saved_path = save_result(cfg, result)  # again, now carrying the comparison
         if cmp["verdict"] == "NOT COMPARABLE":
+            reasons = []
             if "reason" in cmp:
-                why = f"{cmp['reason']}: its score is the search's, not exact"
-            elif "k_differs" in cmp:
-                why = f"k {cmp['k_differs'][0]} vs {cmp['k_differs'][1]}"
-            else:
-                why = f"{cmp['added']} question(s) added, {cmp['removed']} removed"
+                reasons.append(f"{cmp['reason']}: its score is the search's, not exact")
+            if "k_differs" in cmp:
+                reasons.append(f"k {cmp['k_differs'][0]} vs {cmp['k_differs'][1]}")
+            if cmp.get("added") or cmp.get("removed"):
+                reasons.append(f"{cmp['added']} question(s) added, {cmp['removed']} removed")
+            why = "; ".join(reasons) or "the questions or k differ"
             typer.echo(f"baseline:  {baseline} - NOT COMPARABLE ({why})")
         else:
             typer.echo(f"baseline:  {baseline} - {cmp['hits']}/{result.n}, MRR {cmp['mrr']:.4f} (exact)  ->  now {result.hits}/{result.n}, MRR {result.mrr:.4f}: {cmp['verdict']}")

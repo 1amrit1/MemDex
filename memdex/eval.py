@@ -182,7 +182,9 @@ def run_eval(questions: list[Question], search_fn: SearchFn, k: int, source: str
     return result
 
 
-TIE_TOLERANCE = 1e-6  # float32 resolution; chosen by the F8 fix (ASOH's 165/165 check must not fail on a coin-flip tie)
+# float32 resolution. The rule (ASOH's 165/165 check, P1-04 fix round 2): a coin-flip tie at the k-th slot is
+# exempt from BOTH the count and the named list, so `slots_agree < slots` always comes with a named question.
+TIE_TOLERANCE = 1e-6
 
 
 def _only_boundary_tie(er: dict, ar: dict) -> bool:
@@ -190,6 +192,8 @@ def _only_boundary_tie(er: dict, ar: dict) -> bool:
 
     Two chunks with equal scores (duplicate text) can swap places at slot k and k+1 in either search; counting
     that as a DIFF would fail the agreement check for no search fault. Counted as order-only instead (F8).
+    Only a true swap qualifies: the same number of ids missing as extra, and at least one (a short HNSW list
+    is a search fault, not a tie; review r2 F2).
     """
     if not er["scores"]:
         return False
@@ -199,6 +203,8 @@ def _only_boundary_tie(er: dict, ar: dict) -> bool:
     approx_score = dict(zip(a, ar["scores"]))
     missing = [exact_score[i] for i in e if i not in set(a)]
     extra = [approx_score[i] for i in a if i not in set(e)]
+    if not missing or len(missing) != len(extra):
+        return False
     return all(abs(sc - kth) <= TIE_TOLERANCE for sc in missing + extra)
 
 
@@ -215,10 +221,11 @@ def agreement(exact: EvalResult, approx: EvalResult) -> dict:
         e, a = er["ids"], ar["ids"]
         found = len(set(e) & set(a))
         slots += len(e)
-        agree += found
         if er["rank"] == ar["rank"] and set(e) != set(a) and _only_boundary_tie(er, ar):
+            agree += len(e)  # F1: an exempt tie counts as agreeing, so the count and the named list cannot disagree
             order_only += 1  # F8: a swap at the k-th slot between equal scores is not a search fault
             continue
+        agree += found
         if er["rank"] != ar["rank"] or set(e) != set(a):
             differ.append(n)
             ar_score = dict(zip(a, ar["scores"]))

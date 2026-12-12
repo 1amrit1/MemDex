@@ -181,5 +181,20 @@ def test_agreement_treats_a_swap_at_the_kth_score_as_order_only():
     ap = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("c.md", .5 - 1e-8)), 3)  # b and c tie at the k-th score
     ag = agreement(ex, ap)
     assert ag["questions_differ"] == [] and ag["order_only"] == 1
+    assert ag["slots_agree"] == ag["slots"] == 3  # review r2 F1: an exempt tie is not a disagreeing slot either
     far = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("c.md", .4)), 3)  # a real miss still flags
     assert agreement(ex, far)["questions_differ"] == [1]
+
+
+def test_agreement_count_and_named_questions_never_disagree():
+    """Review r2 F1/F2: slots_agree < slots only together with a named question; a short HNSW list is named."""
+    qs = [Question("q", (Expectation("e.md"),))]
+    ex = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8), ("b.md", .5)), 3)
+    short = run_eval(qs, lambda *_: _hits(("e.md", .9), ("a.md", .8)), 3)  # HNSW returned k-1: the k-th exact id is missing
+    ag = agreement(ex, short)
+    assert ag["questions_differ"] == [1] and ag["slots_agree"] == 2 and ag["order_only"] == 0
+    assert ag["detail"][0]["missing"][0]["score"] == .5
+    for ap_hits in ((("e.md", .9), ("a.md", .8), ("c.md", .5 - 1e-8)), (("e.md", .9), ("a.md", .8), ("c.md", .4))):
+        ap = run_eval(qs, lambda *_, h=ap_hits: _hits(*h), 3)
+        ag = agreement(ex, ap)
+        assert (ag["slots_agree"] < ag["slots"]) == bool(ag["questions_differ"])

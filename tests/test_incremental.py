@@ -445,3 +445,243 @@ def test_embedder_id_names_the_chromadb_version():
 
     assert embedder_module.Embedder.MODEL_ID.endswith("/chromadb-" + version("chromadb")), embedder_module.Embedder.MODEL_ID
     assert embedder_module.MODEL_ID.startswith(embedder_module.MODEL_NAME + "/" + str(embedder_module.DIMENSIONS))
+
+
+# ---- P1-16: a re-embedded chunk is written delete-then-upsert, never upserted onto an existing id ------------
+# Chroma 1.5.9 applies an upsert of an existing id as an in-place HNSW update that rewires the neighbours' links;
+# the unpersisted tail is replayed in a random order on every open, so chunks become unreachable at any ef
+# (P1-04 DEBUG r4, 45_debug_r4.md). Content tests cannot see it: the stored content is right, the graph is not.
+# So these tests pin the WRITE ORDER, which is what decides the graph (G-023 item 1, ASOH 2026-12-07).
+
+PREPEND = "## Zero\n\nnew section on top.\n\n"  # every later ordinal of a.md gets new text under its old id
+
+
+def _make_edit(cfg, docs, how):
+    if how == "edit_one":  # one section's text changes, nothing moves
+        (docs / "b.md").write_text(B.replace("bravo second body text.", "bravo second body CHANGED."), encoding="utf-8")
+    elif how == "prepend":
+        (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")
+    elif how == "stale_keys":  # same text, but the stored row has a key the new metadata lacks (update() would keep it)
+        coll = store.get_collection(store.open_client(cfg.index_dir))
+        meta = coll.get(ids=["0:a.md#2"], include=["metadatas"])["metadatas"][0]
+        coll.update(ids=["0:a.md#2"], metadatas=[{**meta, "legacy": 1}])
+        (docs / "a.md").write_text(A.replace("Intro of a.", "Intro of a, edited."), encoding="utf-8")
+
+
+class _Recorder:
+    """Wraps the collection `run_ingest` gets, logging every write in order; `hooks` may run before a call."""
+
+    def __init__(self, coll, trace, hooks=None):
+        self._c, self._trace, self._hooks = coll, trace, hooks or {}
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def _call(self, op, **kw):
+        if op in self._hooks:
+            self._hooks[op](kw)
+        self._trace.append((op, tuple(kw.get("ids") or ())))
+        return getattr(self._c, op)(**kw)
+
+    def delete(self, **kw):
+        return self._call("delete", **kw)
+
+    def upsert(self, **kw):
+        return self._call("upsert", **kw)
+
+    def update(self, **kw):
+        return self._call("update", **kw)
+
+    def add(self, **kw):
+        return self._call("add", **kw)
+
+
+@pytest.mark.parametrize("how", ["edit_one", "prepend", "stale_keys"])
+def test_incremental_ingest_never_upserts_a_vector_onto_an_existing_id(tmp_path, monkeypatch, how):
+    """The regression test for P1-04 DEBUG r4 section 9, on this file's corpus: it fails on the in-place writer."""
+    from chromadb.api.models.Collection import Collection
+
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    _make_edit(cfg, docs, how)
+    in_place: list[str] = []
+
+    def spy(orig):
+        def write(self, *args, **kw):
+            ids = kw["ids"] if "ids" in kw else args[0]
+            if kw.get("embeddings") is not None or len(args) > 1:
+                in_place.extend(self.get(ids=list(ids), include=[])["ids"])  # ids that exist BEFORE this write
+            return orig(self, *args, **kw)
+        return write
+
+    for name in ("upsert", "add", "update"):  # update() with embeddings would be the same in-place write
+        monkeypatch.setattr(Collection, name, spy(getattr(Collection, name)))
+    report, _ = _build(cfg)
+    assert report.mode == "incremental" and report.chunks_embedded >= 1, "the edit must re-embed, or this proves nothing"
+    assert in_place == [], f"vector written onto existing ids (in-place HNSW update): {in_place}"
+    monkeypatch.undo()
+    assert _content(cfg) == _fresh(tmp_path, docs, f"fresh_{how}")
+
+
+def test_a_stale_key_chunk_is_deleted_once_in_its_batch_delete_just_before_the_upsert(tmp_path, monkeypatch):
+    """P1-16 F1: the stale-key chunk is re-embedded like any other, not deleted early (a wider gap, counted twice)."""
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    _make_edit(cfg, docs, "stale_keys")
+    trace: list[tuple] = []
+    real_get = store.get_collection
+    monkeypatch.setattr(store, "get_collection", lambda c: _Recorder(real_get(c), trace))
+    report = run_ingest(cfg, CountingEmbedder(), store.open_client(cfg.index_dir))
+    sid = "0:a.md#2"
+    deletes = [k for k, (op, ids) in enumerate(trace) if op == "delete" and sid in ids]
+    ups = [k for k, (op, ids) in enumerate(trace) if op == "upsert" and sid in ids]
+    assert len(deletes) == 1 and len(ups) == 1, trace
+    assert deletes[0] == ups[0] - 1, trace  # the delete is the call right before the upsert that carries it
+    assert report.chunks_deleted == 0 and report.chunks_replaced == 2, report  # #0 (text) and #2 (stale key)
+
+
+def test_each_batch_is_embedded_then_its_existing_ids_deleted_then_upserted(tmp_path, monkeypatch):
+    """The delete->upsert gap is exactly one call: embed first, delete only the batch's existing ids, upsert at once."""
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    stored = set(_content(cfg))
+    (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")
+    trace: list[tuple] = []
+
+    class Traced(CountingEmbedder):
+        def embed(self, texts):
+            trace.append(("embed", ()))
+            return super().embed(texts)
+
+    real_get = store.get_collection
+    monkeypatch.setattr(store, "get_collection", lambda c: _Recorder(real_get(c), trace))
+    monkeypatch.setattr(ingest_module, "BATCH", 2)
+    report = run_ingest(cfg, Traced(), store.open_client(cfg.index_dir))
+    ups = [k for k, (op, _) in enumerate(trace) if op == "upsert"]
+    assert len(ups) >= 2
+    for k in ups:
+        existing = tuple(i for i in trace[k][1] if i in stored)
+        if existing:
+            assert trace[k - 1] == ("delete", existing), trace
+            assert trace[k - 2][0] == "embed", trace
+        else:
+            assert trace[k - 1][0] == "embed", trace
+    assert not [op for op, _ in trace if op == "add"]
+    assert report.chunks_replaced == 3  # a.md's three old ordinals, in two batches
+
+
+def test_a_search_inside_the_delete_upsert_gap_misses_only_that_batch(tmp_path, monkeypatch):
+    """ASOH's point 1 (G-023): a search that runs between a batch's delete and its upsert misses that batch's
+    re-embedded chunks and nothing else; once the upsert lands, every chunk is found again under the same id."""
+    from memdex.search import search
+
+    monkeypatch.setattr("memdex.embedder.Embedder", FakeEmbedder)
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    before = set(_content(cfg))
+    (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")
+    gaps: list[tuple] = []
+
+    def look(kw):  # runs after this batch's delete and before its upsert, from a handle of its own
+        coll = real_get(store.open_client(cfg.index_dir))
+        visible = set(coll.get(include=[])["ids"])
+        b_top = [h.rel_path for h in search(FakeEmbedder(), coll, "bravo first body text.", k=1)]
+        gaps.append((set(kw["ids"]), before - visible, b_top))
+
+    real_get = store.get_collection
+    monkeypatch.setattr(store, "get_collection", lambda c: _Recorder(real_get(c), [], {"upsert": look}))
+    monkeypatch.setattr(ingest_module, "BATCH", 2)
+    run_ingest(cfg, CountingEmbedder(), store.open_client(cfg.index_dir))
+    assert len(gaps) == 2
+    for batch, missing, b_top in gaps:
+        assert missing <= batch and len(missing) <= 2, (batch, missing)  # only this batch, at most BATCH chunks
+        assert b_top == ["b.md"], "a search in the gap still answers from the other files"
+    assert any(missing for _, missing, _ in gaps), "the gap must really have been observed"
+    monkeypatch.undo()
+    after = _content(cfg)
+    assert before <= set(after)
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    for cid, (text, _, _) in after.items():
+        if cid.startswith("0:a.md#"):
+            got = coll.query(query_embeddings=FakeEmbedder().embed([text]), n_results=1, include=[])["ids"][0]
+            assert got == [cid], (cid, got)
+
+
+@pytest.mark.parametrize("crash_at", [1, 2])
+def test_crash_between_delete_and_upsert_leaves_the_file_to_be_reingested(tmp_path, monkeypatch, crash_at):
+    """ASOH's point 2 (G-023): a crash after a batch's delete and before its upsert must not leave the file marked
+    done. There is no separate "file done" record: `_intact` needs every id key#0..n-1 with the new fingerprint,
+    and a missing id fails it, so `status` lists the file and the next ingest re-ingests it."""
+    monkeypatch.setattr("memdex.embedder.Embedder", FakeEmbedder)
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")
+    trace: list[tuple] = []
+    n = {"upsert": 0}
+
+    def boom(kw):
+        n["upsert"] += 1
+        if n["upsert"] == crash_at:
+            raise RuntimeError("killed between the delete and the upsert")
+
+    real_get = store.get_collection
+    with monkeypatch.context() as m:
+        m.setattr(store, "get_collection", lambda c: _Recorder(real_get(c), trace, {"upsert": boom}))
+        m.setattr(ingest_module, "BATCH", 2)
+        with pytest.raises(RuntimeError, match="killed"):
+            run_ingest(cfg, CountingEmbedder(), store.open_client(cfg.index_dir))
+    assert trace and trace[-1][0] == "delete" and trace[-1][1], f"the crash must land inside the gap: {trace}"
+    deleted = trace[-1][1]
+    assert not set(deleted) & set(_content(cfg)), "the deleted ids are really gone"
+    st = ingest_module.index_status(cfg, store.get_collection(store.open_client(cfg.index_dir)))
+    assert st["mode"] == "incremental"
+    assert "a.md" in st["files"]["changed"] + st["files"]["new"], st["files"]
+    report, _ = _build(cfg)
+    assert report.mode == "incremental" and report.files_changed + report.files_new == 1 and report.files_unchanged == 2
+    assert _content(cfg) == _fresh(tmp_path, docs, f"freshgap{crash_at}")
+
+
+def test_an_embedding_error_deletes_nothing(tmp_path, monkeypatch):
+    """Embed before delete: if the model fails, no chunk has been taken out of the index."""
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    _build(cfg)
+    before = _content(cfg)
+    (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")
+
+    class Fails(CountingEmbedder):
+        def embed(self, texts):
+            raise RuntimeError("model crashed")
+
+    monkeypatch.setattr(ingest_module, "BATCH", 2)
+    with pytest.raises(RuntimeError, match="model crashed"):
+        run_ingest(cfg, Fails(), store.open_client(cfg.index_dir))
+    assert _content(cfg) == before
+
+
+def test_replaced_chunks_count_as_tombstones_and_a_full_build_deletes_nothing(tmp_path, monkeypatch):
+    from chromadb.api.models.Collection import Collection
+
+    deletes: list = []
+    orig = Collection.delete
+
+    def spy(self, *args, **kw):
+        deletes.append(kw.get("ids"))
+        return orig(self, *args, **kw)
+
+    monkeypatch.setattr(Collection, "delete", spy)
+    docs = _corpus(tmp_path)
+    cfg = _cfg(tmp_path, docs)
+    report, _ = _build(cfg)
+    assert report.mode == "full" and report.chunks_replaced == 0 and deletes == []
+    (docs / "a.md").write_text(PREPEND + A, encoding="utf-8")  # 3 old ordinals get new text, 1 new id
+    (docs / "b.md").write_text("# B\n\nIntro of b only.\n", encoding="utf-8")  # #0 new text, #1 and #2 leave
+    report, _ = _build(cfg)
+    assert (report.chunks_replaced, report.chunks_deleted, report.chunks_embedded) == (4, 2, 5)
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    assert store.read_manifest(coll)["deletes_since_full"] == 6

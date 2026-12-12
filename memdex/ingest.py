@@ -5,6 +5,9 @@ fingerprint changed are re-embedded; files that were deleted or are no longer in
 rebuild happens on `--full`, when there is no index, or when the index manifest (chunker/extractor code,
 chunk size, embedding model, schema) differs from what this run would build. Orphan HNSW folders left by
 rebuilds are pruned. The oracle for all of it: an incremental index equals a full rebuild of the same tree.
+That oracle is about CONTENT (ids, text, metadata, vectors). The HNSW graph is never equal to a full rebuild's,
+and it stays sound only because a re-embedded chunk is written as delete-then-upsert, never as an upsert onto
+an id that exists (P1-04 DEBUG r4, G-023 item 1, P1-16).
 
 A file that cannot be indexed (an image-only PDF, a locked PDF, workbook or Word document) is skipped with a WARNING, never an
 exception: the run continues, and the report carries the message to show (runbook 4.8 D13/D16). The one
@@ -68,7 +71,8 @@ class IngestReport:
     purged: list[dict] = field(default_factory=list)  # [{rel_path, why}], why = deleted | excluded | unreadable
     chunks_embedded: int = 0
     chunks_updated: int = 0  # metadata-only updates, no embedding
-    chunks_deleted: int = 0
+    chunks_deleted: int = 0  # chunks that left the index: purged files, extra ordinals
+    chunks_replaced: int = 0  # existing ids re-embedded: deleted, then upserted (one HNSW tombstone each)
     search_config: dict = field(default_factory=dict)
     orphans: dict = field(default_factory=dict)  # {removed, left, bytes}
 
@@ -342,11 +346,25 @@ def run_ingest(cfg: Config, embedder: Embedder, client, full: bool = False) -> I
     upd_ids: list[str] = []
     upd_metas: list[dict] = []
 
+    # Ids in the collection right now that this run may re-embed (one writer: the plan read them all).
+    present = {i for pf in plan.files if pf.status == "changed" for i, _ in plan.stored[pf.key]}
+
     def flush() -> None:
-        # upsert, never add: Chroma's add of an existing id drops the record (I21), and upserts leave no
-        # HNSW tombstone while deletes do (I17/I18)
+        # Delete-then-upsert, NEVER an upsert onto an id that exists (G-023 item 1, ASOH 2026-12-07; P1-16).
+        # Chroma 1.5.9 applies that upsert as an in-place HNSW update which rewires the neighbours' links, and the
+        # unpersisted tail is replayed in a random order on every open, so chunks become unreachable at any ef
+        # (P1-04 DEBUG r4). A delete leaves one tombstone, which is harmless and counted in deletes_since_full.
+        # Embed first, so the delete->upsert gap is one call and an embedding error deletes nothing. A crash in
+        # the gap leaves the file's ids incomplete, `_intact` fails, and the next ingest re-ingests the file.
+        # Upsert, not add: Chroma's add of an existing id drops the record (P1-07 I21), and upsert writes either way.
         if ids:
-            coll.upsert(ids=list(ids), documents=list(docs), metadatas=list(metas), embeddings=embedder.embed(docs))
+            vectors = embedder.embed(docs)
+            existing = [i for i in ids if i in present]
+            if existing:
+                coll.delete(ids=existing)
+                present.difference_update(existing)
+                report.chunks_replaced += len(existing)
+            coll.upsert(ids=list(ids), documents=list(docs), metadatas=list(metas), embeddings=vectors)
             report.chunks_embedded += len(ids)
             ids.clear(), docs.clear(), metas.clear()
 
@@ -386,11 +404,8 @@ def run_ingest(cfg: Config, embedder: Embedder, client, full: bool = False) -> I
                         upd_ids.append(cid), upd_metas.append(meta)
                         if len(upd_ids) >= BATCH:
                             flush_updates()
-                else:
-                    if stale_keys:  # update() merges keys, so a key the new metadata lacks would survive
-                        coll.delete(ids=[cid])
-                        report.chunks_deleted += 1
-                    queue(cid, ch.text, meta)
+                else:  # new or different text, or stale keys (update() merges keys, so a dropped key would
+                    queue(cid, ch.text, meta)  # survive): re-embedded, and flush() deletes the old id first
             keep = {f"{pf.key}#{k}" for k in range(len(pf.chunks))}
             extra = [i for i in old if i not in keep]
             for batch in _batches(extra, 500):
@@ -401,7 +416,7 @@ def run_ingest(cfg: Config, embedder: Embedder, client, full: bool = False) -> I
     flush_updates()
 
     # Last, so a crashed full rebuild leaves no manifest and the next run starts over.
-    deletes = 0 if plan.full_reason else plan.prev_deletes + report.chunks_deleted
+    deletes = 0 if plan.full_reason else plan.prev_deletes + report.chunks_deleted + report.chunks_replaced
     store.write_manifest(coll, {**plan.manifest, "deletes_since_full": deletes})
     report.seconds = time.perf_counter() - started
     report.finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")

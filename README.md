@@ -188,19 +188,19 @@ Retrieval quality is the thing worth measuring, so it ships with an eval set rat
 ```powershell
 Copy-Item eval.example.yaml data\eval\questions.yaml   # then write questions about YOUR docs
 memdex eval
-memdex eval --baseline data\eval\baseline.json   # BELOW / HELD / ABOVE against a saved result
+memdex eval --baseline data\eval\last_result_<date>.json   # BELOW / HELD / ABOVE against a saved result (copy last_result.json to that name first)
 ```
 
 Each question names the file (and optionally a heading) where a good answer lives. `memdex eval` scores every question twice: by **exact** search (brute force over the stored vectors) and by the approximate HNSW search that `search`, `rules` and the hook actually use. The **exact** recall@k and MRR are the judged numbers, and a change must not make the exact recall fall below the baseline. Every question where the two searches disagree is listed as `DIFF`. A `DIFF` can appear after an incremental ingest that re-embeds edited sections: that is a damaged search graph, not a search that is too narrow, and `memdex ingest --full` rebuilds it. Exact eval adds well under a second on a few thousand chunks. Changing the chunk size or the embedding model is then a measurement, not a guess.
 
-`--baseline FILE` compares the exact recall with a saved result and prints `BELOW`, `HELD`, `ABOVE` or `NOT COMPARABLE` (a different question set or `k`), with every question whose rank changed. A result saved before exact scoring existed is marked as such: its score was the search's own.
+`--baseline FILE` compares the exact recall with a saved result and prints `BELOW`, `HELD`, `ABOVE` or `NOT COMPARABLE` (a different question set or `k`, or a baseline saved before exact scoring existed, whose score was the search's own), with every question whose rank changed.
 
 MemDex widens Chroma's search to `ef_search 1000` (Chroma's default, 100, missed true top-5 hits). An existing index picks it up at its next `memdex ingest`, with no re-embed. A `memdex ui` left running across that ingest keeps the old width until it is restarted; `memdex mcp` re-opens the index on every call and needs no restart.
 
 ## Tests
 
 ```powershell
-pytest     # 509 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs, workbooks and Word documents are built in the tests)
+pytest     # 522 tests plus 1 that skips itself (the symlink test's guard), no network, no model download (a fake embedder stands in; PDFs, workbooks and Word documents are built in the tests)
 ```
 
 ## Licence

@@ -14,3 +14,15 @@ questions:
   - q: when does the ferry leave
     project: Travel                        # optional: limit to one project
     expect: [trip.md]
+
+# Code questions (planned for Phase 2; NOT working yet): `collection: code` will search the code index,
+# which `memdex ingest --code` will build from P2-05; code routing and the file-level pass arrive with P2-08.
+# rel_path = <code source name>/<path in that repo>; heading = "> <symbol>": a function, `Class.method`,
+# a class (its header and its methods all count) or `<module>` (imports, constants, top-level code).
+# Once P2-08 lands, each question will be scored at file level (rel_path only) and at symbol level (rel_path + heading).
+# The dev set is data/eval/code_dev.yaml (tune on it); a sealed held-out set also exists, to judge on.
+#
+#  - q: how does a path glob like **/ become a regular expression
+#    collection: code
+#    expect:
+#      - { rel_path: MemDex/memdex/config.py, heading: "> _glob_regex" }

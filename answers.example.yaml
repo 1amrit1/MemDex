@@ -1,0 +1,24 @@
+# Answer eval questions for `memdex answer-eval` (Phase 3a; NOT working yet: the command arrives with P3A-08). Copy to data/eval/ (git-ignored) and write your own.
+# The real sets are data/eval/answers_dev.yaml (tune the prompt on it) and data/eval/answers_heldout.yaml
+# (judged on it, once per model; keep it sealed).
+#
+# answerable: true  - expect: the section that holds the answer (rel_path + a substring of its heading, as in
+#                     eval.example.yaml; any one entry counts). must_include: 2-4 short facts the answer must
+#                     contain, matched literally, case-insensitive, whitespace-normalised. Use the shortest form
+#                     that survives rewording: "marinat" matches marinate and marinating; write 4382.91, not $4382.91.
+# answerable: false - expect: [] and must_include: []; the right answer is a refusal ("NOT IN SOURCES: ...").
+#                     probe (optional): terms that would answer it, used only by a check that they are absent.
+k: 5
+questions:
+  - q: "How long does the sourdough starter rest before the first feed?"
+    expect:
+      - { rel_path: notes/baking.md, heading: "Starter" }
+    must_include: ["12 hours", "room temperature"]
+    answerable: true
+    note: "example | references"
+  - q: "What oven temperature does the rye recipe use?"
+    expect: []
+    must_include: []
+    answerable: false
+    probe: [["rye"], ["re:\\d{3} ?(c|f|degrees)"]]
+    note: "example | not answerable | near-miss: notes/baking.md (wheat only)"

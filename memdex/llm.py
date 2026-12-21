@@ -514,7 +514,7 @@ class LlamaServer:
                     raise LlmStartTimeout(
                         f"llama-server was not ready within {self._start_timeout:g} s; stopped it. "
                         f"Log: {self._log_path}\n{_log_tail(self._log_path)}\n"
-                        "check the log for the cause and try again; a slow disk or a big model may need a longer start timeout")
+                        "check the log for the cause and try again")
                 time.sleep(HEALTH_POLL)
             self._start_ms = (time.monotonic() - t0) * 1000.0
             return self
@@ -658,6 +658,9 @@ class LlamaServer:
             if "error" in box:
                 err = box["error"]
                 if self._proc.poll() is not None or isinstance(err, (ConnectionError, http.client.RemoteDisconnected)):
+                    # A child that dropped the connection is no longer trusted: stopping it makes the class name and
+                    # the "start it again" advice true, since start() refuses an object that is still running.
+                    self.stop()
                     raise LlmServerExited(f"llama-server is not answering ({err}); log: {self._log_path}; "
                                        "start it again to retry") from None
                 if isinstance(err, socket.timeout):

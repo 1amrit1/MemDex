@@ -116,25 +116,176 @@ def requests_of(model: Path) -> list[dict]:
     return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-@pytest.fixture(autouse=True)
-def leak_guard(tmp_path):
-    """After every test no fake child or grandchild may still be alive: a leak fails the test that caused it."""
-    yield
-    leaked = []
-    for rec in tmp_path.rglob("*.record.json"):
+# ---- leak check. ASOH's rule (P3A-05 round 3): a test may never kill a pid it has not proved is still its own fake.
+# Windows hands a freed pid to the next new process within seconds, so "a process holds this number" proves nothing.
+# Identity = created no later than the record's mtime (a reused number is born after it) AND the command line holds
+# fake_llama_server and the record's model path. Anything unproved is reported and left alone: the fake's own 120 s
+# watchdog ends a real orphan.
+FAKE_NAME = "fake_llama_server"
+GC_MARK = "time.sleep(120)"  # the grandchild the fake spawns
+_EPOCH_FT = 116444736000000000  # 1601-01-01 to 1970-01-01 in 100 ns ticks
+
+
+def _win_api():
+    import ctypes
+    from ctypes import wintypes as wt
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    nt = ctypes.WinDLL("ntdll")
+    k.OpenProcess.restype = wt.HANDLE
+    k.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k.CloseHandle.argtypes = [wt.HANDLE]
+    k.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    k.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+    k.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    k.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    nt.NtQueryInformationProcess.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.ULONG,
+                                             ctypes.POINTER(wt.ULONG)]
+    return ctypes, wt, k, nt
+
+
+def _inspect(pid: int, kill_if=None):
+    """None = nobody holds the number; "denied" = alive but not ours to open (so not our child);
+    else (created FILETIME or None, image, command line). If kill_if(created, image, cmd) says yes, the process is
+    terminated through the SAME handle that was just inspected, so the number cannot change hands in between."""
+    if not WIN:
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        info = (None, "", raw.replace(b"\0", b" ").decode("utf-8", "replace"))
+        if kill_if and kill_if(*info):
+            os.kill(pid, 9)
+        return info
+    ctypes, wt, k, nt = _win_api()
+    h = k.OpenProcess(0x1001 if kill_if else 0x1000, False, pid)  # QUERY_LIMITED (+ TERMINATE)
+    if not h and kill_if:
+        h = k.OpenProcess(0x1000, False, pid)  # cannot terminate it: inspect only
+        kill_if = None
+    if not h:
+        return "denied" if ctypes.get_last_error() == 5 else None
+    try:
+        code = wt.DWORD()
+        k.GetExitCodeProcess(h, ctypes.byref(code))
+        if code.value != 259:  # STILL_ACTIVE
+            return None
+        c, e, kt, ut = (wt.FILETIME() for _ in range(4))
+        k.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut))
+        n = wt.DWORD(1024)
+        img = ctypes.create_unicode_buffer(1024)
+        k.QueryFullProcessImageNameW(h, 0, img, ctypes.byref(n))
+        need = wt.ULONG(0)
+        nt.NtQueryInformationProcess(h, 60, None, 0, ctypes.byref(need))  # ProcessCommandLineInformation
+        buf, cmd = ctypes.create_string_buffer(max(need.value, 16)), ""
+        if need.value and nt.NtQueryInformationProcess(h, 60, buf, need.value, ctypes.byref(need)) == 0:
+            class UnicodeString(ctypes.Structure):
+                _fields_ = [("Length", wt.USHORT), ("MaximumLength", wt.USHORT), ("Buffer", ctypes.c_void_p)]
+
+            us = UnicodeString.from_buffer(buf)
+            cmd = ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer else ""
+        info = ((c.dwHighDateTime << 32) | c.dwLowDateTime, img.value, cmd)
+        if kill_if and kill_if(*info):
+            k.TerminateProcess(h, 1)
+        return info
+    finally:
+        k.CloseHandle(h)
+
+
+def _record_ft(rec: Path) -> int:
+    return os.stat(rec).st_mtime_ns // 100 + _EPOCH_FT
+
+
+def _probe(pid: int, rec_ft: int, marks: tuple, kill: bool = False) -> str:
+    """dead | reused (not the fake: born after its record, or not ours to open) | survivor (proved the fake) |
+    ambiguous (alive, cannot be proved either way). Only a survivor is ever killed, and only if kill is set."""
+    def proved(created, image, cmd):
+        return (created is None or created <= rec_ft) and all(m in cmd for m in marks)
+
+    got = _inspect(pid, proved if kill else None)
+    if got is None:
+        return "dead"
+    if got == "denied":
+        return "reused"
+    created, image, cmd = got
+    if created is not None and created > rec_ft:
+        return "reused"
+    return "survivor" if proved(created, image, cmd) else "ambiguous"
+
+
+def _verdict(pid: int, rec_ft: int, marks: tuple, wait: float, kill: bool) -> str:
+    end = time.monotonic() + wait
+    while True:
+        v = _probe(pid, rec_ft, marks)
+        if v in ("dead", "reused") or time.monotonic() >= end:
+            break
+        time.sleep(0.05)
+    if v == "survivor" and kill:
+        _probe(pid, rec_ft, marks, kill=True)
+    return v
+
+
+def _live_fakes(root: Path) -> list[int]:
+    """Live python processes whose command line holds the fake's name and a path under root, record or no record."""
+    if WIN:
+        ctypes, wt, k, nt = _win_api()
+        arr, got = (wt.DWORD * 16384)(), wt.DWORD()
+        k.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(got))
+        pids = list(arr[:got.value // 4])
+    else:
+        pids = [int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit()]
+    prefix, found = str(root) + os.sep, []
+    for pid in pids:
+        if pid in (0, os.getpid()):
+            continue
+        got = _inspect(pid)
+        if got is None or got == "denied":
+            continue
+        image, cmd = got[1], got[2]
+        if ("python" in Path(image).name.lower() or not image) and FAKE_NAME in cmd and prefix in cmd:
+            found.append(pid)
+    return found
+
+
+def leak_check(root: Path, wait: float = 5.0, kill: bool = True) -> dict:
+    """confirmed = proved survivors of a record (killed if kill); unconfirmed = alive but unprovable (left alone);
+    unrecorded = live fakes under root that never wrote a record (flagged, never killed)."""
+    out: dict = {"confirmed": [], "unconfirmed": [], "unrecorded": []}
+    seen = set()
+    for rec in root.rglob("*.record.json"):
         try:
             data = json.loads(rec.read_text(encoding="utf-8"))
+            rec_ft = _record_ft(rec)
         except (OSError, ValueError):
             continue
-        for key in ("pid", "grandchild_pid"):
+        model = str(rec)[:-len(".record.json")]
+        for key, marks in (("pid", (FAKE_NAME, model)), ("grandchild_pid", (GC_MARK,))):
             pid = data.get(key)
-            if pid and not _wait_dead(pid, 5.0):
-                leaked.append(pid)
-                if WIN:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
-                else:
-                    os.kill(pid, 9)
-    assert not leaked, f"orphan process(es) left behind: {leaked}"
+            if not pid:
+                continue
+            seen.add(pid)
+            v = _verdict(pid, rec_ft, marks, wait, kill)
+            if v == "survivor":
+                out["confirmed"].append(pid)
+            elif v == "ambiguous":
+                out["unconfirmed"].append(pid)
+    end = time.monotonic() + wait
+    while True:
+        out["unrecorded"] = [p for p in _live_fakes(root) if p not in seen]
+        if not out["unrecorded"] or time.monotonic() >= end:
+            break
+        time.sleep(0.05)
+    return out
+
+
+@pytest.fixture(autouse=True)
+def leak_guard(tmp_path):
+    """After every test no fake child or grandchild may still be alive: a leak fails the test that caused it.
+    Nothing is killed unless it is proved to be this test's own fake (see leak_check)."""
+    yield
+    found = leak_check(tmp_path)
+    assert not any(found.values()), (
+        f"orphan process(es) left behind: {found}. Only 'confirmed' ones were killed; the others are left running "
+        "(the fake ends itself after 120 s), so check them by hand")
 
 
 @pytest.fixture
@@ -432,6 +583,7 @@ def test_start_timeout_raises_504_and_kills_child(tmp_path):  # L25
         srv.start()
     assert e.value.status == 504
     assert str(tmp_path / "server.log") in str(e.value) and "try again" in str(e.value)
+    assert "longer start timeout" not in str(e.value)  # N4: there is no setting a user could change today
     assert not _alive(srv.pid) and not _alive(fake_pid_of(model)) and _port_closed(srv.port)
 
 
@@ -666,7 +818,9 @@ def test_dropped_connection_with_live_child_is_server_exited(tmp_path):  # L50 (
     with srv:
         with pytest.raises(LlmServerExited) as e:
             srv.chat(USER_MSG)
-        assert srv.running and str(tmp_path / "server.log") in str(e.value)
+        fpid = fake_pid_of(model)
+        assert str(tmp_path / "server.log") in str(e.value) and "start it again" in str(e.value)
+        assert not srv.running and _wait_dead(fpid, 2.0)  # N3: stopped, so "start it again" is true
 
 
 def test_socket_timeout_stops_child_and_names_log(tmp_path, monkeypatch):  # L51 (F6)
@@ -821,3 +975,58 @@ def test_api_key_never_starts_with_a_dash(monkeypatch):  # L45 (added in BUILD: 
     drawn = iter(["-" + "a" * 42, "--" + "b" * 41, "c" * 43])
     monkeypatch.setattr(llm.secrets, "token_urlsafe", lambda n: next(drawn))
     assert llm._new_key() == "c" * 43
+
+
+# ---------------------------------------------------------------- the leak check itself (N1, N2)
+
+def _sleeper(*extra: str) -> subprocess.Popen:
+    """A process this test starts and owns. The base interpreter, not a venv launcher, so one pid is the one process."""
+    exe = getattr(sys, "_base_executable", sys.executable)
+    return subprocess.Popen([exe, "-c", "import time; time.sleep(60)", *extra], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _reap(p: subprocess.Popen) -> None:
+    p.kill()
+    p.wait(10)
+
+
+@win_only
+def test_leak_check_ignores_a_reused_pid(tmp_path):  # N1
+    """A live process holds the recorded number but was born after the record: it is not the fake, so it is neither
+    reported nor killed."""
+    stranger = _sleeper()
+    try:
+        rec = tmp_path / "old.gguf.record.json"
+        rec.write_text(json.dumps({"pid": stranger.pid, "grandchild_pid": None}), encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(rec, (old, old))  # the record predates the process: the number was reused
+        found = leak_check(tmp_path, wait=0.5)
+        assert found == {"confirmed": [], "unconfirmed": [], "unrecorded": []}
+        assert stranger.poll() is None, "the leak check killed a process that is not the fake"
+    finally:
+        _reap(stranger)
+
+
+def test_leak_check_flags_a_real_survivor(tmp_path):  # N1, positive control
+    model = tmp_path / "live.gguf"
+    survivor = _sleeper(FAKE_NAME + ".py", str(model))
+    try:
+        Path(str(model) + ".record.json").write_text(json.dumps({"pid": survivor.pid, "grandchild_pid": None}),
+                                                     encoding="utf-8")
+        found = leak_check(tmp_path, wait=0.5)
+        assert found["confirmed"] == [survivor.pid] and not found["unconfirmed"]
+        assert survivor.wait(10) is not None, "a proved survivor is killed"
+    finally:
+        _reap(survivor)
+
+
+def test_leak_check_finds_a_fake_without_a_record(tmp_path):  # N2
+    """No record, so nothing can be proved from one: flag it, never kill it."""
+    orphan = _sleeper(FAKE_NAME + ".py", str(tmp_path / "x.gguf"))
+    try:
+        found = leak_check(tmp_path, wait=0.5)
+        assert found["unrecorded"] == [orphan.pid] and not found["confirmed"]
+        assert orphan.poll() is None, "an unrecorded fake is flagged and left alone"
+    finally:
+        _reap(orphan)

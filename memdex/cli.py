@@ -90,30 +90,15 @@ def fetch_model(config: Optional[str] = ConfigOpt) -> None:
     typer.echo("OK - model present" if emb.is_present() else "FAILED - model files missing after download")
 
 
-@app.command()
-def ingest(
-    full: bool = typer.Option(False, "--full", help="Re-embed everything (also clears HNSW tombstones)"),
-    config: Optional[str] = ConfigOpt,
-) -> None:
-    """Update the index from all configured sources and UI projects: only changed files are re-embedded (offline)."""
-    block_network()
+def _post_prune(cfg, index_dir, report, path) -> None:
+    """A rebuild leaves its old HNSW folder behind, and on Windows this process still holds it open (LIVE READ
+    P1-07 I19: PermissionError WinError 32). Closing every Chroma client in the process lets it go (I20),
+    so prune again now. The caller keeps no reference to the client or collection, by design."""
     from memdex import store
-    from memdex.embedder import Embedder, ModelMissing
-    from memdex.extract import ExtractorMissing
-    from memdex.ingest import NothingToIngest, run_ingest, save_report
+    from memdex.ingest import save_report
 
-    cfg = _config(config)
-    try:
-        report = run_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.index_dir), full=full)
-    except (ModelMissing, NothingToIngest, ExtractorMissing) as exc:
-        typer.secho(str(exc), fg="red", err=True)
-        raise typer.Exit(1)
-
-    # A rebuild leaves its old HNSW folder behind, and on Windows this process still holds it open (LIVE READ
-    # P1-07 I19: PermissionError WinError 32). Closing every Chroma client in the process lets it go (I20),
-    # so prune again now. No local reference to the client or collection is kept above, by design.
     store.release_clients()
-    post = store.prune_orphan_segments(cfg.index_dir)
+    post = store.prune_orphan_segments(index_dir)
     pre = report.orphans or {}
     report.orphans = {
         "removed": list(pre.get("removed", [])) + post.get("removed", []),
@@ -121,19 +106,23 @@ def ingest(
         "bytes": pre.get("bytes", 0) + post.get("bytes", 0),
         "skipped": post.get("skipped", ""),  # ASOH's rule: a skipped prune says why, never silently
     }
-    save_report(cfg, report)
+    save_report(cfg, report, path)
 
+
+def _print_ingest(index_dir, report, max_chars, store_label: str = "") -> None:
     # Warnings go to stderr so stdout stays the report. Exit stays 0: the run completed, the file was skipped.
     for w in report.warnings:
         typer.secho(f"warning: {w['message']}", fg="yellow", err=True)
-    typer.echo(f"index:     {cfg.index_dir}")
+    typer.echo(f"index:     {index_dir}")
+    if store_label:
+        typer.echo(f"store:     {store_label}")
     typer.echo("mode:      " + ("incremental" if report.mode == "incremental" else f"full - {report.reason}"))
     typer.echo(
         f"files:     {report.files}  (new {report.files_new} · changed {report.files_changed} · "
         f"unchanged {report.files_unchanged} · purged {report.files_purged})"
     )
     typer.echo(
-        f"chunks:    {report.chunks}  (max_chars {cfg.max_chars}; embedded {report.chunks_embedded} · "
+        f"chunks:    {report.chunks}  (max_chars {max_chars}; embedded {report.chunks_embedded} · "
         f"metadata only {report.chunks_updated} · deleted {report.chunks_deleted}; "
         f"truncated at 256 tokens: {report.truncated} of those embedded)"
     )
@@ -157,17 +146,67 @@ def ingest(
 
 
 @app.command()
-def stats(config: Optional[str] = ConfigOpt) -> None:
-    """Show what is in the index, read from the store itself (offline)."""
+def ingest(
+    full: bool = typer.Option(False, "--full", help="Re-embed everything (also clears HNSW tombstones)"),
+    code: bool = typer.Option(False, "--code", help="Update the code index (the config's code: list) instead of the docs"),
+    all_: bool = typer.Option(False, "--all", help="Update the docs index, then the code index"),
+    config: Optional[str] = ConfigOpt,
+) -> None:
+    """Update the index from all configured sources and UI projects: only changed files are re-embedded (offline). `--code` updates the code index instead; `--all` does both."""
     block_network()
+    if code and all_:
+        typer.secho("use --code or --all, not both", fg="red", err=True)
+        raise typer.Exit(2)
     from memdex import store
+    from memdex.config import check_code_sources
+    from memdex.embedder import Embedder, ModelMissing
+    from memdex.extract import ExtractorMissing
+    from memdex.ingest import NothingToIngest, code_last_ingest_path, run_code_ingest, run_ingest
+    from memdex.codechunk import CODE_MAX_CHARS
 
     cfg = _config(config)
-    coll = store.get_collection(store.open_client(cfg.index_dir))
-    if coll is None:
-        typer.echo("index is empty - run: memdex ingest")
-        raise typer.Exit(1)
-    s = store.summarize(coll)
+    if not code:  # plain ingest and --all: the docs store, exactly as before
+        try:
+            report = run_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.index_dir), full=full)
+        except (ModelMissing, NothingToIngest, ExtractorMissing, store.StoreMixError) as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(1)
+        _post_prune(cfg, cfg.index_dir, report, cfg.last_ingest_path)
+        _print_ingest(cfg.index_dir, report, cfg.max_chars)
+    if code or all_:
+        if not cfg.has_code:  # checked BEFORE open_client, which would create the folder (P2-05 I11)
+            if code:
+                typer.secho("no code sources: add a code: list to memdex.yaml", fg="red", err=True)
+                raise typer.Exit(1)
+            typer.echo("code:      no code: list in the config - code index not updated")
+            return
+        try:  # before open_client and before any plan: a moved repo must never purge the code store (P2-04 D8)
+            check_code_sources(cfg)
+        except ConfigError as exc:
+            typer.secho(f"config error: {exc}", fg="red", err=True)
+            raise typer.Exit(2)
+        if all_:
+            typer.echo("")
+        try:
+            report = run_code_ingest(cfg, Embedder(cfg.model_dir), store.open_client(cfg.code_index_dir), full=full)
+        except (ModelMissing, NothingToIngest, store.StoreMixError) as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(1)
+        _post_prune(cfg, cfg.code_index_dir, report, code_last_ingest_path(cfg))
+        _print_ingest(cfg.code_index_dir, report, CODE_MAX_CHARS, store_label="code")
+
+
+def _code_coll(cfg):
+    """The code collection, or None when no code store exists. `open_client` creates its folder, so a read path
+    checks `store_exists` first (P2-05 I11)."""
+    from memdex import store
+
+    if not store.store_exists(cfg.code_index_dir):
+        return None
+    return store.get_collection(store.open_client(cfg.code_index_dir), name=store.CODE_COLLECTION)
+
+
+def _print_docs_stats(cfg, s) -> None:
     typer.echo(f"index:     {cfg.index_dir}")
     typer.echo(f"files:     {s['files']}  (superseded: {s['superseded_files']})")
     typer.echo(f"chunks:    {s['chunks']}")
@@ -180,6 +219,55 @@ def stats(config: Optional[str] = ConfigOpt) -> None:
         typer.secho(f"note: {s['chunks_without_project']} chunks predate projects - run: memdex ingest", fg="yellow")
 
 
+@app.command()
+def stats(config: Optional[str] = ConfigOpt) -> None:
+    """Show what is in the index, read from the store itself (offline). With a code: list, the code index too."""
+    block_network()
+    from memdex import store
+
+    cfg = _config(config)
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    if not cfg.has_code:
+        if coll is None:
+            typer.echo("index is empty - run: memdex ingest")
+            raise typer.Exit(1)
+        _print_docs_stats(cfg, store.summarize(coll))
+        return
+
+    from memdex.config import check_code_sources
+    from memdex.ingest import code_summary
+
+    if coll is None:
+        typer.echo("index is empty - run: memdex ingest")
+    else:
+        _print_docs_stats(cfg, store.summarize(coll))
+    typer.echo("")
+    try:
+        check_code_sources(cfg)
+    except ConfigError as exc:
+        typer.secho(f"code index:  config error - {exc}", fg="red", err=True)
+        raise typer.Exit(2)
+    ccoll = _code_coll(cfg)
+    if ccoll is None:
+        typer.echo("code index is empty - run: memdex ingest --code")
+        if coll is None:
+            raise typer.Exit(1)
+        return
+    c = code_summary(ccoll)
+    typer.echo(f"code index: {cfg.code_index_dir}")
+    typer.echo(f"files:     {c['files']}")
+    typer.echo(f"chunks:    {c['chunks']}")
+    typer.echo("languages:")
+    for name, n in c["by_language"].items():
+        typer.echo(f"  {name:<12}{n}")
+    typer.echo("units:")
+    for name, n in c["by_unit"].items():
+        typer.echo(f"  {name:<12}{n}")
+    typer.echo("projects:")
+    for name, n in c["by_project"].items():
+        typer.echo(f"  {name:<24}{n}")
+
+
 def _capped(label: str, rels: list[str]) -> None:
     for rel in rels[:20]:
         typer.echo(f"  {label:<10} {rel}")
@@ -187,29 +275,9 @@ def _capped(label: str, rels: list[str]) -> None:
         typer.echo(f"  {label:<10} ... and {len(rels) - 20} more (--json lists all)")
 
 
-@app.command()
-def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable output"), config: Optional[str] = ConfigOpt) -> None:
-    """What the next ingest would change, orphan folders and ef_search. Read-only: writes nothing (offline)."""
-    block_network()
-    from memdex import store
-    from memdex.extract import ExtractorMissing
-    from memdex.ingest import index_status
-
-    cfg = _config(config)
-    coll = store.get_collection(store.open_client(cfg.index_dir))
-    if coll is None:
-        typer.echo("index is empty - run: memdex ingest")
-        raise typer.Exit(1)
-    try:
-        st = index_status(cfg, coll)
-    except ExtractorMissing as exc:
-        typer.secho(str(exc), fg="red", err=True)
-        raise typer.Exit(1)
-    if json_out:
-        typer.echo(json.dumps(st, ensure_ascii=True, indent=2))
-        return
+def _print_status(st, head: str = "index:       ", hint: str = " - run: memdex ingest --full", prune_cmd: str = "an ingest") -> None:
     f = st["files"]
-    typer.echo(f"index:       {st['index_dir']}")
+    typer.echo(f"{head}{st['index_dir']}")
     typer.echo("next ingest: " + ("incremental" if st["mode"] == "incremental" else f"FULL REBUILD - {st['full_reason']}"))
     if st["mode"] == "incremental":
         typer.echo(
@@ -231,10 +299,10 @@ def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable
     if not o["count"]:
         note = ""
     elif o["foreign"]:
-        note = (f" - an ingest removes {o['count'] - len(o['foreign'])} ({held}); "
+        note = (f" - {prune_cmd} removes {o['count'] - len(o['foreign'])} ({held}); "
                 f"{len(o['foreign'])} hold other files and are left")
     else:
-        note = f" - an ingest removes them ({held})"
+        note = f" - {prune_cmd} removes them ({held})"  # only `ingest --code` prunes the code folder
     if not o.get("known", True):
         typer.echo("orphans:     unknown - the catalogue lists no vector segment, so none is called an orphan")
     else:
@@ -242,10 +310,77 @@ def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable
     wanted = st["search"]["wanted"] or "Chroma default"
     typer.echo(f"search:      ef_search {st['search']['ef_search']} (wanted: {wanted})")
     pct = 100 * st["deletes_since_full"] / max(st["chunks"], 1)
-    hint = " - run: memdex ingest --full" if st["compact_recommended"] else ""
+    hint = hint if st["compact_recommended"] else ""
     typer.echo(f"tombstones:  {st['deletes_since_full']} deleted since the last full rebuild ({pct:.0f}% of {st['chunks']}){hint}")
     li = st["last_ingest"]
     typer.echo("last ingest: " + (f"{li.get('finished_at')} ({li.get('mode', 'full')}, {li.get('seconds')}s)" if li else "no record yet"))
+
+
+@app.command()
+def status(json_out: bool = typer.Option(False, "--json", help="Machine-readable output"), config: Optional[str] = ConfigOpt) -> None:
+    """What the next ingest would change, orphan folders and ef_search. Read-only: writes nothing (offline). With a code: list, the code index too."""
+    block_network()
+    from memdex import store
+    from memdex.extract import ExtractorMissing
+    from memdex.ingest import code_index_status, index_status
+
+    cfg = _config(config)
+    coll = store.get_collection(store.open_client(cfg.index_dir))
+    if not cfg.has_code:  # no code list: today's command, untouched
+        if coll is None:
+            typer.echo("index is empty - run: memdex ingest")
+            raise typer.Exit(1)
+        try:
+            st = index_status(cfg, coll)
+        except ExtractorMissing as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(1)
+        if json_out:
+            typer.echo(json.dumps(st, ensure_ascii=True, indent=2))
+            return
+        _print_status(st)
+        return
+
+    from memdex.config import check_code_sources
+
+    st = None
+    if coll is not None:
+        try:
+            st = index_status(cfg, coll)
+        except ExtractorMissing as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(1)
+    code_st, code_err, ccoll = None, "", None
+    try:
+        check_code_sources(cfg)  # before the plan: a moved repo would otherwise read as "every file deleted"
+        ccoll = _code_coll(cfg)
+        if ccoll is not None:
+            code_st = code_index_status(cfg, ccoll)
+    except ConfigError as exc:
+        code_err = str(exc)
+    if json_out:
+        out = dict(st) if st is not None else {"index_dir": str(cfg.index_dir), "empty": True}
+        if code_err:
+            out["code"] = {"index_dir": str(cfg.code_index_dir), "error": code_err}
+        else:
+            out["code"] = code_st if code_st is not None else {"index_dir": str(cfg.code_index_dir), "empty": True}
+        typer.echo(json.dumps(out, ensure_ascii=True, indent=2))
+    else:
+        if st is None:
+            typer.echo("index is empty - run: memdex ingest")
+        else:
+            _print_status(st)
+        typer.echo("")
+        if code_err:
+            typer.secho(f"code index:  config error - {code_err}", fg="red", err=True)
+        elif code_st is None:
+            typer.echo("code index is empty - run: memdex ingest --code")
+        else:
+            _print_status(code_st, head="code index:  ", hint=" - the next memdex ingest --code rebuilds in full", prune_cmd="memdex ingest --code")
+    if code_err:
+        raise typer.Exit(2)
+    if st is None and code_st is None:
+        raise typer.Exit(1)
 
 
 @app.command()

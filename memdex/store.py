@@ -1,5 +1,8 @@
-"""The on-disk vector store: one embedded Chroma collection; MemDex 'collections' (rules, status, ...) and
-'projects' are metadata fields.
+"""The on-disk vector store: one embedded Chroma collection per store folder; MemDex 'collections' (rules, status, ...)
+and 'projects' are metadata fields.
+
+Two stores exist and never share a folder (G-028 item 5): the docs collection `memdex` in `cfg.index_dir`, and the
+code collection `memdex_code` in `cfg.code_index_dir`. Callers pass the folder and, for code, `name=CODE_COLLECTION`.
 
 One physical collection keeps scores comparable across categories, and a `where` filter gives the
 per-category / per-project view. Embeddings are always passed in explicitly, so Chroma's own embedding
@@ -20,10 +23,20 @@ import chromadb
 from chromadb.config import Settings
 
 COLLECTION = "memdex"
+CODE_COLLECTION = "memdex_code"  # a distinct name in a distinct folder: a caller that forgets `name` reads "empty", never the wrong store
 SEARCH_CONFIG: dict = {"ef_search": 1000}  # G-003 (ASOH 2026-11-29): Chroma's default 100 missed true top-5 hits (27 vs 28/33 on identical indexes); 1000 matched exact search on every measured run, +1 ms/query, no size cost (P1-04).
 MANIFEST_KEY = "memdex_manifest"
 HNSW_FILES = frozenset({"header.bin", "data_level0.bin", "length.bin", "link_lists.bin", "index_metadata.pickle"})
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+class StoreMixError(RuntimeError):
+    """Raised before any delete when a folder would hold both the docs and the code collection."""
+
+
+def store_exists(index_dir: Path) -> bool:
+    """True when the folder holds a Chroma catalogue. Creates nothing: read paths call this before `open_client`, which mkdirs."""
+    return (Path(index_dir) / "chroma.sqlite3").is_file()
 
 
 def open_client(index_dir: Path) -> chromadb.ClientAPI:
@@ -31,16 +44,21 @@ def open_client(index_dir: Path) -> chromadb.ClientAPI:
     return chromadb.PersistentClient(path=str(index_dir), settings=Settings(anonymized_telemetry=False))
 
 
-def reset_collection(client: chromadb.ClientAPI) -> chromadb.Collection:
-    if COLLECTION in [c.name for c in client.list_collections()]:
-        client.delete_collection(COLLECTION)
-    return client.create_collection(COLLECTION, configuration={"hnsw": {"space": "cosine", **SEARCH_CONFIG}})
+def reset_collection(client: chromadb.ClientAPI, *, name: str = COLLECTION) -> chromadb.Collection:
+    names = [c.name for c in client.list_collections()]
+    other = CODE_COLLECTION if name == COLLECTION else COLLECTION
+    if name in (COLLECTION, CODE_COLLECTION) and other in names:
+        # Checked before the delete so a mistaken call destroys nothing.
+        raise StoreMixError(f"{client.get_settings().persist_directory} already holds the '{other}' collection; the docs and code collections never share a folder.")
+    if name in names:
+        client.delete_collection(name)
+    return client.create_collection(name, configuration={"hnsw": {"space": "cosine", **SEARCH_CONFIG}})
 
 
-def get_collection(client: chromadb.ClientAPI) -> chromadb.Collection | None:
-    if COLLECTION not in [c.name for c in client.list_collections()]:
+def get_collection(client: chromadb.ClientAPI, *, name: str = COLLECTION) -> chromadb.Collection | None:
+    if name not in [c.name for c in client.list_collections()]:
         return None
-    return client.get_collection(COLLECTION)
+    return client.get_collection(name)
 
 
 def ensure_search_config(coll: chromadb.Collection) -> dict:

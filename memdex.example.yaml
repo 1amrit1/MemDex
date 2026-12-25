@@ -1,6 +1,6 @@
 # MemDex sources config. Copy to memdex.yaml (git-ignored) and edit the paths.
 # Relative paths resolve against this file's folder.
-# Scalar settings (index_dir, model_dir, data_dir, max_chars) belong in .env - see .env.example.
+# Scalar settings (index_dir, code_index_dir, model_dir, data_dir, max_chars) belong in .env - see .env.example.
 # They may also be set here as a fallback; .env / environment variables win.
 #
 # This file is optional: projects created in the web UI (memdex ui -> Upload) live under
@@ -22,3 +22,12 @@ sources:
       - { match: "**/ARCHIVED/**",     collection: archive }
       - { match: "PROJECTS/**",        collection: projects }
       - { match: "**",                 collection: references }
+
+# Code (Phase 2): its own store (code_index_dir, default <index folder>_code, e.g. .index_code), filled by
+# `memdex ingest --code`, searched only with -C code or --all, never by the hook.
+# code:
+#   - path: C:\Users\you\Projects\myrepo
+#     name: myrepo       # prefixes every cited path (myrepo/pkg/mod.py), so it must be unique and have no slash (default: folder name)
+#     types: [py]        # py by function/class; cs, js, ts, ps1, sql, sh, m by line windows (default: [py])
+#     include: ["**"]
+#     exclude: ["tests/fixtures/**"]   # venv, .venv, env, __pycache__, .git, node_modules, build, dist, bin, obj, .index* and site-packages are always excluded

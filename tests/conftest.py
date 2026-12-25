@@ -12,7 +12,10 @@ from fake_embedder import DIMS, FakeEmbedder  # noqa: F401  (re-exported for tes
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    for key in ("MEMDEX_CONFIG", "MEMDEX_INDEX_DIR", "MEMDEX_MODEL_DIR", "MEMDEX_MAX_CHARS", "MEMDEX_DATA_DIR"):
+    for key in (
+        "MEMDEX_CONFIG", "MEMDEX_INDEX_DIR", "MEMDEX_MODEL_DIR", "MEMDEX_MAX_CHARS", "MEMDEX_DATA_DIR",
+        "MEMDEX_CODE_INDEX_DIR",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 

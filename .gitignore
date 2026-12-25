@@ -8,6 +8,7 @@ __pycache__/
 # local data - never committed
 .index/
 .index_backup*/
+.index_code*/
 models/
 data/
 memdex.yaml

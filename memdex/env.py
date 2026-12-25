@@ -43,7 +43,7 @@ def load_env(path: str | Path | None = None) -> dict[str, str]:
 
 
 # The scalar settings that memdex.yaml also offers; an env / .env value for one of these silently beats the YAML.
-SETTING_KEYS = ("MEMDEX_INDEX_DIR", "MEMDEX_MODEL_DIR", "MEMDEX_DATA_DIR", "MEMDEX_MAX_CHARS")
+SETTING_KEYS = ("MEMDEX_INDEX_DIR", "MEMDEX_MODEL_DIR", "MEMDEX_DATA_DIR", "MEMDEX_MAX_CHARS", "MEMDEX_CODE_INDEX_DIR")
 
 
 def env_overrides(cwd: str | Path, config_base: str | Path | None, environ: dict[str, str] | None = None) -> dict:
